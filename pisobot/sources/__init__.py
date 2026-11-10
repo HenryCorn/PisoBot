@@ -161,6 +161,8 @@ def apply_rent_details(listing, details):
             setattr(listing, key, details[key])
     if details.get("exclusive") is not None:
         listing.exclusive = details["exclusive"]
+    if details.get("postcode") and not listing.full_postcode:
+        listing.full_postcode = details["postcode"]
     if details.get("council_tax_included") is not None:
         listing.council_tax_included = details["council_tax_included"]
     private_rent_costs(listing)
