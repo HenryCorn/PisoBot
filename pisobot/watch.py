@@ -13,8 +13,8 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import (archive, cache, config, d1, main as pipeline, metrics as app_metrics, net, signals, sweep, telegram, timing,
-               users, waf)
+from . import (archive, cache, config, d1, epc, main as pipeline, metrics as app_metrics, net, signals, sweep, telegram,
+               timing, users, waf)
 
 log = logging.getLogger(__name__)
 LONDON = ZoneInfo("Europe/London")
@@ -225,6 +225,7 @@ class Watcher:
             raise err
         if not dry_run:
             _put_meta("watch_last_success", dt.datetime.now(dt.timezone.utc).isoformat())
+            epc.purge_expired()          # retention for certificate/address rows: independent of use, no-op when never used
             # Loop/source liveness is separate from lookup health. A successful heartbeat
             # must not hide an enrichment outage, including sweep-only inventory.
             retries = sum(archive.lookup_degraded(p.chat_id or users.owner_chat() or "owner",
