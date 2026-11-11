@@ -32,7 +32,7 @@ def iso(minutes_ago, now=NOW):
 class TimingBase(Base):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.dict(os.environ, {"ALERT_TIMING": "1"}))
+        self.enterContext(patch.dict(os.environ, {"ALERT_TIMING": "1", "SIGNALS": ""}))
         for target in (patch.object(main.enrich, "geocode"), patch.object(main.enrich, "assign_crime_percentiles"),
                        patch.object(main, "passes_area", return_value=None), patch.object(main, "_ensure_photos"),
                        patch.object(telegram, "throttle")):
@@ -68,7 +68,7 @@ class TimingBase(Base):
 class MeasurementTests(Base):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.dict(os.environ, {"ALERT_TIMING": "1"}))
+        self.enterContext(patch.dict(os.environ, {"ALERT_TIMING": "1", "SIGNALS": ""}))
 
     def listing(self, i, source="rm", listed=None):
         l = home(i)
@@ -458,7 +458,7 @@ class EquivalenceTests(TimingBase):
             seen = re.sub(r"\d{4}-\d\d-\d\dT?[\d:.+\-Z]*|[0-9a-f]{16,}", "~", (Path(state) / "seen.json").read_text())
             return sent, seen, dump(Path(state) / "pisobot.db")
 
-    def test_the_only_database_difference_from_current_main_is_the_timing_table(self):
+    def test_the_database_matches_current_main_with_timing_enabled(self):
         try:
             baseline_main = baseline_module("main", "pisobot/main.py")
             baseline_watch = baseline_module("watch", "pisobot/watch.py")
@@ -469,9 +469,8 @@ class EquivalenceTests(TimingBase):
         ours = self.scenario(watch.Watcher, main)
         self.assertEqual(theirs[0], ours[0])                                   # same alerts, same people, same card text
         self.assertEqual(theirs[1], ours[1])                                   # same seen state
-        extra = set(ours[2]) - set(theirs[2])
-        self.assertEqual(extra, {"alert_timing"})                              # the ONE new table
-        self.assertEqual({t: v for t, v in ours[2].items() if t != "alert_timing"}, theirs[2])      # every other table identical
+        self.assertEqual(theirs[2], ours[2])                                   # same tables and rows
+        self.assertIn("alert_timing", ours[2])
         self.assertEqual(len(ours[2]["alert_timing"]), len([s for s in ours[0]]))                   # one row per accepted alert
         self.assertGreater(len(ours[0]), 2)
 

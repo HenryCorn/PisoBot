@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from requests import RequestException
 
 from . import (archive, cache, collage, config, costs, d1, enrich, extract, intelligence, mapgen, models, net,
-               flatmetrics, places, prefs, ranking, renter, rental_text, taste, telegram, timing, tracker, users, waf)
+               flatmetrics, places, prefs, ranking, renter, rental_text, signals, taste, telegram, timing, tracker, users, waf)
 from .sources import lq, nhg, onthemarket, openrent, otm_rent, rightmove, sharetobuy, spareroom, zoopla
 from .sources import detail_fields, private_rent_costs
 
@@ -304,6 +304,12 @@ def send_report(top, saved, rest, title, flags_of, preview_dir=None, map_url=Non
         else:
             result = telegram.send_card(jpeg, text, kb, f"🏠 Listing #{i}")
             if l is not None:
+                if signals.enabled():
+                    try:
+                        signals.defer(signals.capture(
+                            l, users.current_chat() or users.owner_chat(), "report"))
+                    except Exception as ex:
+                        print(f"signal capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
                 telegram.remember_photos(l.key, result, shown if jpeg else [])
             telegram.throttle()
     if preview_dir:
@@ -756,6 +762,11 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                 telegram.send_text(title, silent=True)
                 print("Sent silent no-new summary; unchanged listing cards suppressed")
             else:
+                shown_cards = list(report_top)
+                try:
+                    signals.annotate(shown_cards)      # local reads only, bounded; a no-op unless SIGNALS=1
+                except Exception as ex:
+                    print(f"signals skipped ({net.sanitize_error(ex)})", file=sys.stderr)
                 send_report(report_top, report_saved, report_rest, title, flags_of, preview_dir,
                             map_url=mapgen.url(rentals) if config.MAP_URL else None)
         reported_keys = {l.key for l in report_top}
@@ -779,6 +790,10 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     delivered = set()
     delivery_errors = []
     timing_rows = []
+    if live and to_send:
+        # Opportunity labels for the cards about to go out: local reads only (read-only SQLite, short busy timeout), a hard
+        # time budget, never raises; a no-op unless SIGNALS=1.
+        signals.annotate([l for l, _ in to_send][:max(0, alert_budget.get("attempts", config.MAX_ALERTS_PER_RUN))])
     for l, reason in to_send:
         attempts_left = alert_budget.get("attempts", alert_budget.get("remaining", config.MAX_ALERTS_PER_RUN))
         if attempts_left <= 0:
@@ -824,6 +839,11 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                         l, reason, "sweep" if sweep or l.key in sweep_keys else "head"))
                 except Exception as ex:
                     print(f"alert timing capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
+            if signals.enabled():      # memory only: no I/O between Telegram accepting the card and the receipt
+                try:
+                    signals.defer(signals.capture(l, person_id, "alert"))
+                except Exception as ex:
+                    print(f"signal capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
         seen[l.key] = _record(l, today, alerted=True, prev=seen.get(l.key))
         if local_rentals:
             token = archive.intent_token(person_id, l.key)

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import collage, config, net, ranking, tgtext, timing, users
+from . import collage, config, net, ranking, signals, tgtext, timing, users
 from .sources import PRIVATE_RENT
 
 API = "https://api.telegram.org/bot{token}/{method}"
@@ -258,6 +258,9 @@ def format_listing(l, reason="new", rank=None, flags=""):
     if move_in_line(l):
         lines.append(move_in_line(l))
     lines.append(commute_line(l))
+    signal_text = signals.card_line(l)
+    if signal_text:                  # G3: at most two labelled hypotheses; empty unless SIGNALS=1
+        lines.append(e(signal_text))
     if getattr(l, "ai_summary", None):
         lines.append(f"ℹ️ <i>{e(l.ai_summary)}</i>")
     tags = []
