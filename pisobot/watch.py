@@ -82,6 +82,7 @@ class Watcher:
             return True
 
     def cycle(self, kind="rentals", stop_event=None, dry_run=False, chat_id=None):
+        self.reap_facts()
         started_at = time.time()
         started = time.monotonic()
         source_stats = {}
@@ -92,6 +93,7 @@ class Watcher:
             success = True
             return result
         finally:
+            self.reap_facts()
             try:
                 self._metrics_writer.record_cycle(
                     started_at, time.monotonic() - started, success,
@@ -220,6 +222,11 @@ class Watcher:
             signals.flush()              # after releasing the run lock; optional, bounded telemetry
         except Exception as ex:
             log.warning("signals: flush failed (%s)", net.sanitize_error(ex))
+        if not dry_run:
+            try:
+                facts.flush()            # after releasing the run lock; the main process's only facts.db write
+            except Exception as ex:
+                log.warning("facts: queue flush failed (%s)", net.sanitize_error(ex))
         if errors:
             try:
                 errors[0].pisobot_cycle_stages = list(stage_failures)
@@ -256,11 +263,21 @@ class Watcher:
         if not facts.enabled() or self.reap_facts() == "running" or not facts.pending():
             return
         try:
-            self._facts_proc = subprocess.Popen([sys.executable, "-m", "pisobot.facts"], stdin=subprocess.DEVNULL,
-                                                cwd=str(Path(__file__).resolve().parents[1]))
-            self._facts_started = time.monotonic()
+            proc = subprocess.Popen([sys.executable, "-m", "pisobot.facts"], stdin=subprocess.DEVNULL,
+                                    cwd=str(Path(__file__).resolve().parents[1]))
+            self._facts_proc, self._facts_started = proc, time.monotonic()
+            timer = threading.Timer(facts.STEP_SECONDS + facts.KILL_GRACE_SECONDS, self._kill_facts, args=(proc,))
+            timer.daemon = True          # its own timer: kills the child whatever the watcher is doing (a long cycle, a sweep)
+            timer.start()
         except OSError as ex:
             log.warning("facts step could not start (%s)", type(ex).__name__)
+
+    @staticmethod
+    def _kill_facts(proc):
+        if proc.poll() is None:
+            log.warning("facts step exceeded its budget; killed by its timer")
+            with contextlib.suppress(Exception):
+                proc.kill()
 
     def reap_facts(self):
         """Collect a finished facts step, or kill one that outlived its budget (a hung read). Returns "running" or None."""
