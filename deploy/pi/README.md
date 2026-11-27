@@ -140,7 +140,10 @@ Confirm the VPS has this exact commit before continuing. If the repository is pr
 method; never put a GitHub access token in a URL. Keep code root-owned,
 readable by `pisobot`, not group/world writable. Keep kit and app separate.
 Export records the app commit; import refuses a different commit or dirty
-tracked files. Do not combine a migration with the other agent's application
+tracked files. Export also refuses an app-root `.env` (including a dangling
+symlink) and non-ignored untracked app files: reconcile configuration with the
+private environment file without printing credentials before exporting.
+Do not combine a migration with the other agent's application
 changes. Never copy an x86 virtualenv onto ARM.
 
 ## 3. Select storage and provision (Pi only)
@@ -493,7 +496,12 @@ archive is newer or compare every intervening button action.
 Restored env files accept only application variable names, with `STORAGE=local`,
 `FETCH_CHAIN=plain` and the matching state path. `PYTHONPATH`, `LD_PRELOAD`,
 `INSECURE_SSL` and unknown names are refused without logging values.
-The installed `pisobot-vps-handoff.conf` fences the old VPS during final export;
+The final exporter uses systemd's D-Bus properties (via `busctl`) to require
+both non-triggered, negated marker conditions and both non-ignored
+`ExecStartPre` guards on the loaded watcher, before creating the handoff marker.
+Missing/inaccessible systemd properties fail closed; install the drop-in and
+reload systemd first. A masked unit with no loaded service properties cannot
+pass this check. The installed `pisobot-vps-handoff.conf` fences the old VPS during final export;
 see cutover.md for installation, masking and rollback. The Pi drop-in also
 honours the marker when exporting back. Successful import clears a handoff
 marker only after validation; failed import keeps it.

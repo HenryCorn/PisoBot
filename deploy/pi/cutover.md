@@ -54,22 +54,20 @@ sudo install -m 644 /opt/pisobot/migration/pisobot-vps-handoff.conf \
   /etc/systemd/system/pisobot-watch.service.d/handoff.conf
 sudo systemctl daemon-reload
 sudo systemctl cat pisobot-watch.service
-# Additional fence, if supported by this unit layout:
-sudo systemctl mask pisobot-watch.service
 sudo systemctl show pisobot-watch.service \
   -p ActiveState -p SubState -p UnitFileState -p MainPID -p Result
 ```
 
-Required: `ActiveState=inactive`, `SubState=dead`, `UnitFileState=disabled` or `masked`,
+Required: `ActiveState=inactive`, `SubState=dead`, `UnitFileState=disabled`,
 `MainPID=0`, normally `Result=success`. The unit allows up to 180 seconds for
 shutdown. If it timed out/was killed or the last cycle failed, inspect the
 journal before continuing; an abrupt stop just after Telegram accepts a message
 can still duplicate that message before its local checkpoint.
 
-The installed VPS unit is normally a regular file under `/etc/systemd/system`;
-`systemctl mask` can refuse to overwrite it. **Do not force masking, delete the
-unit or replace it with a symlink.** In that case retain `disabled` and use the
-installed handoff drop-in as the startup fence. Confirm `systemctl cat` includes
+Keep the unit disabled and loaded through the export. A masked unit whose
+service properties are unavailable cannot pass the exporter fence check.
+Do not force masking, delete the unit or replace it with a symlink.
+Confirm `systemctl cat` includes
 both `HANDED-OFF-TO-PI` and `.import-in-progress` conditions and `ExecStartPre`
 guards at `/var/lib/pisobot`. Custom state paths require matching drop-ins.
 Masking and real systemd condition behaviour must be verified on the day.
@@ -92,8 +90,10 @@ sudo env PISOBOT_EXPECT_HOST=REPLACE_WITH_VPS_HOSTNAME PISOBOT_EXPECT_ARCH=x86_6
 ```
 
 Expect `quiesced=True; final=True`, a database count and the encrypted archive's
-SHA256. Export checks the installed source service is inactive and disabled/masked; it
-does not stop it for you. It snapshots all owner/guest DBs, seen/cache JSON,
+SHA256. Export checks the installed source service is inactive and disabled and queries
+its loaded systemd conditions and pre-start guards; it does not stop it for you.
+It refuses an app-root `.env` or non-ignored untracked app files.
+It snapshots all owner/guest DBs, seen/cache JSON,
 tiles and the environment. Keep the final archive and checksum for rollback.
 Before snapshotting, **while holding both application locks**, it writes and
 synchronizes `/var/lib/pisobot/HANDED-OFF-TO-PI` and its directory ancestry.
@@ -110,7 +110,7 @@ See README "Failure procedure" for residual scratch/partial-output handling.
 
 After a successful export, reconfirm `ActiveState=inactive`, `MainPID=0` and
 disabled/masked status. Confirm the marker exists and the drop-in is loaded before allowing the Pi to
-scan. If masking was unavailable, test the condition fence now, while the Pi
+scan. Test the condition fence now, while the Pi
 is still stopped: a VPS `systemctl start` must leave it inactive with
 `ConditionResult=no`. If it becomes active, stop it and fix the fence before
 continuing, then take a new final export. Do not treat exit code zero from

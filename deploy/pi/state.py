@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tarfile
 import time
@@ -96,6 +97,41 @@ def check_state(root):
             with path.open() as stream:
                 json.load(stream)
     return databases
+
+
+def systemd_fence():
+    def bus(*arguments):
+        try:
+            result = subprocess.run(
+                ["busctl", "--system", "--json=short", *arguments],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            return json.loads(result.stdout)
+        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+            raise ValueError("Cannot inspect the loaded systemd handoff fence") from error
+
+    service = "org.freedesktop.systemd1"
+    unit = bus("call", service, "/org/freedesktop/systemd1", service + ".Manager",
+               "GetUnit", "s", "pisobot-watch.service")
+    require(isinstance(unit, dict) and unit.get("type") == "o" and isinstance(unit.get("data"), list)
+            and len(unit["data"]) == 1 and isinstance(unit["data"][0], str),
+            "Cannot inspect the loaded systemd handoff fence")
+    path = unit["data"][0]
+    conditions = bus("get-property", service, path, service + ".Unit", "Conditions")
+    commands = bus("get-property", service, path, service + ".Service", "ExecStartPre")
+    require(isinstance(conditions, dict) and conditions.get("type") == "a(sbbsi)"
+            and isinstance(conditions.get("data"), list) and isinstance(commands, dict)
+            and commands.get("type") == "a(sasbttttuii)" and isinstance(commands.get("data"), list),
+            "Cannot inspect the loaded systemd handoff fence")
+    for marker in ("/var/lib/pisobot/HANDED-OFF-TO-PI", "/var/lib/pisobot/.import-in-progress"):
+        require(any(isinstance(row, list) and len(row) == 5
+                    and row[:4] == ["ConditionPathExists", False, True, marker]
+                    for row in conditions["data"]),
+                "Loaded watcher lacks a required handoff marker condition")
+        require(any(isinstance(row, list) and len(row) == 10
+                    and row[:3] == ["/usr/bin/test", ["/usr/bin/test", "!", "-e", marker], False]
+                    for row in commands["data"]),
+                "Loaded watcher lacks a required handoff ExecStartPre guard")
 
 
 @contextlib.contextmanager
@@ -492,6 +528,8 @@ def main(args):
         plain_path(scratch)
         require(state != scratch and state not in scratch.parents and scratch not in state.parents,
                 "Scratch and state must be separate trees")
+    elif command == "systemd-fence":
+        systemd_fence()
     elif command == "private-file":
         private_file(Path(args[0]))
     elif command == "snapshot":

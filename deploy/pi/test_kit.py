@@ -37,12 +37,35 @@ class KitTests(unittest.TestCase):
         self.target = self.root / "target"
         self.app = self.root / "app"
         for directory in (self.source, self.target, self.app, self.root / "config", self.root / "scratch",
-                          self.root / "venv/bin", self.source / "users/123", self.source / "tiles"):
+                          self.root / "venv/bin", self.root / "bin", self.source / "users/123", self.source / "tiles"):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         (self.root / "venv/bin/python").symlink_to(sys.executable)
+        busctl = self.root / "bin/busctl"
+        busctl.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "markers = ['/var/lib/pisobot/HANDED-OFF-TO-PI', '/var/lib/pisobot/.import-in-progress']\n"
+            "failure = os.environ.get('TEST_FENCE', '')\n"
+            "if sys.argv[-1] == 'pisobot-watch.service':\n"
+            "    result = {'type': 'o', 'data': ['/fake/unit']}\n"
+            "elif sys.argv[-1] == 'Conditions':\n"
+            "    rows = [['ConditionPathExists', False, True, p, 0] for p in markers]\n"
+            "    if failure == 'condition': rows.pop()\n"
+            "    if failure == 'or-condition': rows[0][1] = True\n"
+            "    result = {'type': 'a(sbbsi)', 'data': rows}\n"
+            "elif sys.argv[-1] == 'ExecStartPre':\n"
+            "    rows = [['/usr/bin/test', ['/usr/bin/test', '!', '-e', p], False, 0, 0, 0, 0, 0, 0, 0] for p in markers]\n"
+            "    if failure == 'guard': rows.pop()\n"
+            "    if failure == 'ignored-guard': rows[0][2] = True\n"
+            "    result = {'type': 'a(sasbttttuii)', 'data': rows}\n"
+            "else:\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps(result))\n"
+        )
+        busctl.chmod(0o700)
         for name in ("watch.lock", "run.lock"):
             (self.source / name).touch()
-        self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+        self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PATH=f"{self.root / 'bin'}:{os.environ['PATH']}",
                         PISOBOT_TEST_ROOT=str(self.root),
                         PISOBOT_EXPECT_HOST=subprocess.check_output(["hostname", "-s"], text=True).strip(),
                         PISOBOT_EXPECT_ARCH=platform.machine(),
@@ -79,6 +102,7 @@ class KitTests(unittest.TestCase):
         self.archive = self.root / "snapshot.age"
         (self.app / "tests").mkdir()
         (self.app / "pisobot").mkdir()
+        (self.app / ".gitignore").write_text(".env\nunit-tests-ran\nfail-unit\nfail-scan\n")
         (self.app / "pisobot/__init__.py").write_text("")
         (self.app / "tests/test_fixture.py").write_text(
             "import os, unittest\nfrom pathlib import Path\n"
@@ -262,7 +286,7 @@ class KitTests(unittest.TestCase):
         for fail in ("1", "0"):
             with self.subTest(encryption_failure=fail):
                 self.invoke("vps-export.sh", "--archive", str(self.archive), "--final", success=fail == "0",
-                            extra_env={"PATH": f"{directory}:{os.environ['PATH']}",
+                            extra_env={"PATH": f"{directory}:{self.env['PATH']}",
                                        "TEST_EXPORT_TRACE": str(trace), "TEST_FAIL_ENCRYPT": fail})
                 self.assertEqual(json.loads(trace.read_text()), {"locks_available": True, "fenced": True})
                 self.assertTrue((self.source / "HANDED-OFF-TO-PI").is_file())
@@ -402,6 +426,32 @@ class KitTests(unittest.TestCase):
         self.invoke("nightly-backup.sh", "--dry-run", extra_env={
             "PISOBOT_BACKUP_TARGET": "unused.invalid", "PISOBOT_BACKUP_DIR": "/unused"})
         self.assertEqual(before, sorted(p.relative_to(self.root) for p in self.root.rglob("*")))
+
+    def test_final_export_refuses_an_incomplete_loaded_systemd_fence(self):
+        for failure in ("condition", "or-condition", "guard", "ignored-guard"):
+            with self.subTest(failure=failure):
+                output = self.invoke("vps-export.sh", "--archive", str(self.archive), "--final",
+                                     success=False, extra_env={"TEST_FENCE": failure})
+                self.assertIn("Loaded watcher lacks", output)
+                self.assertFalse((self.source / "HANDED-OFF-TO-PI").exists())
+                self.assertFalse(self.archive.exists())
+        self.export("--final")
+
+    def test_export_refuses_dotenv_and_untracked_files_before_fencing(self):
+        for filename, symlink in ((".env", False), (".env", True), ("untracked.txt", False)):
+            with self.subTest(filename=filename):
+                path = self.app / filename
+                if symlink:
+                    path.symlink_to(self.app / "missing")
+                else:
+                    path.write_text("synthetic-value\n")
+                output = self.invoke("vps-export.sh", "--archive", str(self.archive), "--final", success=False)
+                self.assertIn(".env exists" if filename == ".env" else "untracked non-ignored", output)
+                self.assertNotIn("synthetic-value", output)
+                self.assertFalse((self.source / "HANDED-OFF-TO-PI").exists())
+                self.assertFalse(self.archive.exists())
+                path.unlink()
+        self.export("--final")
 
     def test_locked_source_and_output_overwrite_refused(self):
         with (self.source / "watch.lock").open("a") as lock:

@@ -29,6 +29,7 @@ guard_test_paths "$ARCHIVE" "$PISOBOT_AGE_RECIPIENTS"
 if (( DRY_RUN )); then
     note "Would verify host/storage and source commit; stop/disable NOTHING."
     note "Would require inactive source for --quiesced, and disabled/masked source for --final."
+    note "Would reject app .env and untracked non-ignored files; --final checks the loaded systemd handoff fence."
     note "For --final, would persist HANDED-OFF-TO-PI under application locks before snapshotting."
     note "Would retain that startup fence on later failure; see cutover.md for recovery."
     note "Would snapshot ALL SQLite databases via online backup, copy JSON/users/tiles and private env."
@@ -39,6 +40,12 @@ fi
 need age
 need git
 guard_storage
+[[ ! -e "$APP/.env" && ! -L "$APP/.env" ]] ||
+    die "Application .env exists; consolidate effective configuration into the exported environment file first."
+if ! UNTRACKED="$(git -c safe.directory="$APP" -C "$APP" ls-files --others --exclude-standard)"; then
+    die "Cannot inspect untracked application files."
+fi
+[[ -z "$UNTRACKED" ]] || die "Application has untracked non-ignored files; inspect and resolve them before export."
 [[ ! -e "$ARCHIVE" && ! -L "$ARCHIVE" && ! -e "$ARCHIVE.sha256" && ! -L "$ARCHIVE.sha256" ]] ||
     die "Output already exists; choose a fresh name (no overwrite)."
 [[ -d "$(dirname -- "$ARCHIVE")" && ! -L "$(dirname -- "$ARCHIVE")" ]] || die "Create the private output directory first."
@@ -46,6 +53,7 @@ guard_storage
 [[ ! -e "$STATE/.import-in-progress" ]] || die "State has an incomplete import; resolve it first."
 if (( FINAL )); then
     guard_stopped fenced
+    "$PYTHON" "$KIT_DIR/state.py" systemd-fence
     note "FINAL EXPORT: a fail-closed handoff fence is established under application locks."
     note "It remains on any later failure; do not restart either host without the cutover.md recovery checks."
 elif (( QUIESCED )); then
