@@ -604,8 +604,8 @@ is not an encryption test. It also injects ciphertext/checksum/directory/
 ancestor sync failures before installation and encryption failure after fencing.
 No test contacts Telegram, portals or a live host.
 
-The suite creates/deletes dedicated `pisobot-kit-test-*` folders under this
-directory, keeps SQLite WAL connections open during export, preserves fake
+The suite creates/deletes dedicated `pisobot-kit-test-*` folders in the system
+temporary directory (or `TMPDIR`), keeps SQLite WAL connections open during export, preserves fake
 saved/hidden and per-user state, exercises actual age encryption/import,
 checks modes/re-runs, and rejects corrupt archives, wrong identities,
 hosts/commits, held locks, unsafe archive paths/links and failed validation.

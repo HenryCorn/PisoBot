@@ -28,7 +28,7 @@ class KitTests(unittest.TestCase):
             raise RuntimeError("Missing dependency: age and age-keygen (install age, then re-run)")
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="pisobot-kit-test-", dir=KIT)
+        self.tmp = tempfile.TemporaryDirectory(prefix="pisobot-kit-test-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.root.chmod(0o700)
