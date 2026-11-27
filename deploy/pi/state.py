@@ -112,7 +112,7 @@ def systemd_fence():
 
     service = "org.freedesktop.systemd1"
     unit = bus("call", service, "/org/freedesktop/systemd1", service + ".Manager",
-               "GetUnit", "s", "pisobot-watch.service")
+               "LoadUnit", "s", "pisobot-watch.service")
     require(isinstance(unit, dict) and unit.get("type") == "o" and isinstance(unit.get("data"), list)
             and len(unit["data"]) == 1 and isinstance(unit["data"][0], str),
             "Cannot inspect the loaded systemd handoff fence")
