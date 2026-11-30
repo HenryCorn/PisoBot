@@ -2,6 +2,7 @@ import importlib.util
 import pathlib
 import subprocess
 import unittest
+import urllib.error
 from unittest import mock
 
 
@@ -77,6 +78,14 @@ class GateTests(unittest.TestCase):
         with mock.patch.object(gate, "api", side_effect=gate.GateError("rate limited")):
             with self.assertRaises(gate.GateError):
                 gate.passed(REPO, "main", SHA)
+
+    def test_http_rate_limit_records_retry_delay(self):
+        error = urllib.error.HTTPError(
+            "https://api.github.com/public", 429, "limited", {"Retry-After": "1800"}, None)
+        with mock.patch.object(gate.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(gate.GateError) as raised:
+                gate.api("/repos/example/app")
+        self.assertEqual(raised.exception.retry_after, 1800)
 
     def test_branch_resolution_and_invalid_output(self):
         result = subprocess.CompletedProcess([], 0, f"{SHA}\trefs/heads/main\n", "")

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check GitHub CI and deploy %i every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=60
+Unit=autodeploy@%i.service
+
+[Install]
+WantedBy=timers.target

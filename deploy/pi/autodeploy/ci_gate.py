@@ -22,7 +22,9 @@ TIMEOUT = 20
 
 
 class GateError(Exception):
-    pass
+    def __init__(self, message, retry_after=300):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def api(path, query=None):
@@ -40,6 +42,14 @@ def api(path, query=None):
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        import time
+        try:
+            delay = max(int(exc.headers.get("Retry-After", "0")),
+                        int(exc.headers.get("X-RateLimit-Reset", "0")) - int(time.time()))
+        except ValueError:
+            delay = 300
+        raise GateError(f"GitHub API returned HTTP {exc.code}", max(300, min(delay, 86400))) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise GateError(f"GitHub API unavailable: {exc}") from exc
     if not isinstance(data, dict):

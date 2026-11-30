@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover interrupted deployment for %i before application startup
+
+[Service]
+Type=oneshot
+User=root
+UMask=0022
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /opt/autodeploy/deploy.py --config /etc/autodeploy/%i.conf recover --boot
+TimeoutStartSec=5min
