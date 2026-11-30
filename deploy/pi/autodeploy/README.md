@@ -106,8 +106,8 @@ sudo apt-get install python3-venv git nodejs
 
 CI uses Node 24; the isolated verification below checks the Pi's installed
 version too. Verify the original venv satisfies both approved requirements
-manifests before reuse. The SD-card rehearsal took about 14 minutes; commands
-default to 30-minute bounds and the polling unit to four hours. Review these
+manifests before reuse. SD-card rehearsals took about 14-36 minutes; individual
+commands default to 30-minute bounds and the polling unit to four hours. Review these
 bounds alongside the health timeout before unattended use.
 
 Create a dedicated build account with no access to the service's state/config:
