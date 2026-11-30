@@ -5,7 +5,7 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from pisobot import cache, costs, enrich, main, mapgen, net, prefs, telegram
+from pisobot import cache, config, costs, enrich, main, mapgen, net, prefs, telegram
 from pisobot.models import Listing
 from pisobot.sources import (PRIVATE_RENT, apply_rent_details, cached_search, monthly_rent, otm_rent,
                              private_rent_costs, rent_from_text, rightmove, zoopla)
@@ -35,18 +35,20 @@ class RentalTests(unittest.TestCase):
 
     def test_bills_are_estimated_unless_included_and_deposit_is_five_weeks(self):
         l = private_rent_costs(Listing("rm", "1", "u", "a", 1, PRIVATE_RENT, tenure="rent", rent=1300))
-        self.assertEqual((l.bills, l.estimated, l.min_deposit), (280, ["bills"], 1500))
+        # utilities 130 + London-average band C council tax 153 (neither band nor borough known)
+        self.assertEqual((l.bills, l.estimated, l.min_deposit), (283, ["bills"], 1500))
+        self.assertEqual((l.utilities_monthly, l.council_tax_monthly), (130, 153))
         self.assertTrue(costs.compute(l))
-        self.assertEqual((l.monthly_cost, l.deposit), (1580, 1500))
+        self.assertEqual((l.monthly_cost, l.deposit), (1583, 1500))
         inc = private_rent_costs(Listing("rm", "2", "u", "a", 1, PRIVATE_RENT, tenure="rent", rent=1500,
                                          description="Lovely flat, all bills included"))
         self.assertEqual((inc.bills, inc.estimated), (0, []))
         exc = private_rent_costs(Listing("rm", "3", "u", "a", 1, PRIVATE_RENT, tenure="rent", rent=1500,
                                          description="Bills included? No - bills not included"))
-        self.assertEqual(exc.bills, 280)
+        self.assertEqual(exc.bills, 283)
         ct = private_rent_costs(Listing("rm", "4", "u", "a", 1, PRIVATE_RENT, tenure="rent", rent=1400,
                                         description="*BILLS INCLUDED (except Council Tax)*"))
-        self.assertEqual((ct.bills, ct.estimated), (150, ["council tax"]))
+        self.assertEqual((ct.bills, ct.estimated), (153, ["council tax"]))
 
     def test_rightmove_skips_shares_and_students_and_reads_full_size_photos(self):
         props = [rm_property(1), rm_property(2, propertySubType="House Share"), rm_property(3, students=True),
@@ -70,6 +72,14 @@ class RentalTests(unittest.TestCase):
             homes = otm_rent.search()
         self.assertEqual([(h.source, h.id, h.rent, h.tenure) for h in homes], [("otmr", "1", 1400, "rent")])
 
+    def test_onthemarket_keeps_flat_titles_mentioning_reception_rooms(self):
+        card = {"id": "1", "property-title": "1 bedroom flat with reception room",
+                "humanised-property-type": "Flat", "price": "£1,400 pcm", "bedrooms": 1}
+        self.assertIsNotNone(otm_rent._listing(card))
+        for kind in ("Room", "Studio", "House share"):
+            with self.subTest(kind=kind):
+                self.assertIsNone(otm_rent._listing({**card, "humanised-property-type": kind}))
+
     def test_zoopla_reads_the_server_components_stream(self):
         rows = [{"listingId": "7", "price": "£1,300 pcm", "title": "1 bed flat to rent", "address": "Home W6",
                  "features": [{"iconId": "bed", "content": 1}], "pos": {"lat": 51.49, "lng": -0.22},
@@ -91,7 +101,7 @@ class RentalTests(unittest.TestCase):
                              "floorPlan": {"image": [{"filename": "p.jpg"}]},
                              "detailedDescription": "All bills included<br>First floor flat"}, separators=(",", ":"))
         with patch.object(net, "page", return_value=f'<script>self.__next_f.push([1,{json.dumps("6:" + detail)}])</script>'):
-            self.assertTrue(zoopla.refine(h))
+            self.assertFalse(zoopla.refine(h))  # explicit communal bathroom is a hard room-let exclusion
         self.assertEqual((h.bills, h.floorplan), (0, "https://lid.zoocdn.com/u/1024/768/p.jpg"))
         self.assertTrue(h.excluded_by_keywords())
 
@@ -106,7 +116,7 @@ class RentalTests(unittest.TestCase):
         first = cached_search("rm", search)
         again = cached_search("rm", search)
         self.assertEqual(search.call_count, 1)
-        self.assertEqual((again[0].key, again[0].rent, again[0].bills), (first[0].key, 1300, 280))
+        self.assertEqual((again[0].key, again[0].rent, again[0].bills), (first[0].key, 1300, 283))
         stale = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=12)).isoformat()
         cache._data["rent_search"]["rm"]["at"] = stale
         cached_search("rm", search)
@@ -157,6 +167,51 @@ class RentalTests(unittest.TestCase):
             home = Listing("otmr", "1", "u", "a", 1, PRIVATE_RENT, tenure="rent", rent=1300)
             self.assertEqual(apply_rent_details(home, {"description": words}), keep, words)
 
+    def test_whole_flat_descriptions_are_not_rejected_by_substrings_or_shared_access(self):
+        descriptions = (
+            "A bedroom in an attractive flat", "Bathroom including a shower",
+            "Reception room including a dining area", "Over 600 sq ft", "Over 60 sqm",
+            "Beautifully preserved interiors", "Near Culinary Studio", "Reserved parking space",
+            "A double room, living room", "Shared entrance hall leading to the flat",
+            "Shared lift serving the flat", "No shared kitchen or bathroom",
+            "This is not a studio flat", "A reception room in the flat",
+            "The building is over 60 years old",
+        )
+        for description in descriptions:
+            with self.subTest(description=description):
+                home = Listing("rm", "1", "u", "London", 1, PRIVATE_RENT, tenure="rent", rent=1300)
+                self.assertTrue(apply_rent_details(home, {"description": description}))
+                self.assertFalse(home.excluded_by_keywords())
+        self.assertIn("Check advert: studio", " ".join(
+            Listing("rm", "1", "u", "London", 1, PRIVATE_RENT, tenure="rent",
+                    description="Near Culinary Studio").feature_tags))
+
+    def test_explicit_restrictions_and_structured_studios_remain_excluded(self):
+        for description in ("Room in a shared house", "Double room to rent", "Studio flat",
+                            "Sharing a spacious kitchen and bathroom", "Students only",
+                            "Only for students", "Retirement flat", "For tenants aged 60",
+                            "Property is now reserved", "Short term let", "Bedsit to rent",
+                            "For over 60s", "For over-55 residents", "Restricted to over 60"):
+            with self.subTest(description=description):
+                home = Listing("rm", "1", "u", "London", 1, PRIVATE_RENT, tenure="rent",
+                               description=description)
+                self.assertTrue(home.excluded_by_keywords())
+        self.assertIsNone(rightmove._listing(rm_property(1, propertySubType="Studio")))
+        self.assertIsNotNone(rightmove._listing(rm_property(2, summary="Near a yoga studio")))
+
+    def test_zero_bill_estimates_are_not_presented_as_included(self):
+        with patch.object(config, "RENT_BILLS_ESTIMATE", 0):
+            home = private_rent_costs(Listing("rm", "1", "u", "London", 1, PRIVATE_RENT,
+                                             tenure="rent", rent=1300, description="Bills not included"))
+        self.assertIn("utilities ~£0 (estimate)", telegram.finance_lines(home)[0])
+        except_tax = private_rent_costs(Listing("rm", "3", "u", "London", 1, PRIVATE_RENT, tenure="rent",
+                                                rent=1300, description="Bills included except council tax"))
+        self.assertEqual((except_tax.utilities_monthly, except_tax.council_tax_monthly), (0, 153))
+        self.assertIn("utilities incl.", telegram.finance_lines(except_tax)[0])
+        included = private_rent_costs(Listing("rm", "2", "u", "London", 1, PRIVATE_RENT,
+                                              tenure="rent", rent=1300, description="All bills included"))
+        self.assertIn("bills included", telegram.finance_lines(included)[0])
+
     def test_onthemarket_rental_details_read_the_published_deposit(self):
         p = {"id": "5", "lettingDetails": {"items": ["Furnished", "Deposit: £1172.00", "Long term let"]},
              "description": "One bedroom flat", "minimumAreaSqFt": "450"}
@@ -172,7 +227,7 @@ class RentalTests(unittest.TestCase):
                                           lat=51.51, lng=-0.14))
         with patch.object(rightmove, "refine", return_value=True):
             self.assertIsNone(main.passes_basic(home))
-        self.assertEqual(home.monthly_cost, 1480)
+        self.assertEqual(home.monthly_cost, 1483)
 
     def test_report_lists_rentals_even_when_cheaper_homes_fill_the_cheapest_places(self):
         def home(i, **kw):
@@ -234,7 +289,8 @@ class RentalTests(unittest.TestCase):
                                        available="2026-10-19"))
         costs.compute(l)
         lines = telegram.finance_lines(l)
-        self.assertIn("Bills: ~£280", lines[0])
+        self.assertEqual(lines[0], "💷 <b>£1,300 rent</b> · ~£1,583 all-in "
+                                   "<i>(council tax ~C, London average £153 · utilities ~£130)</i>")
         self.assertIn("£1.5k dep", lines[1])
         self.assertIn("from 2026-10-19", lines[1])
         self.assertNotIn("Lease", telegram.facts_line(l))

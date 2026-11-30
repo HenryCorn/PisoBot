@@ -2,10 +2,13 @@ import datetime as dt
 import html
 import json
 import os
+import re
 import time
 from zoneinfo import ZoneInfo
 
-from . import collage, config, net, ranking
+from requests import RequestException
+
+from . import collage, config, net, ranking, tgtext, users
 from .sources import PRIVATE_RENT
 
 API = "https://api.telegram.org/bot{token}/{method}"
@@ -25,23 +28,49 @@ def quiet_now():
     return h >= start or h < end
 
 
-def _call(method, files=None, **data):
+def _call(method, files=None, loud=False, **data):
+    """loud=True (a top match while the person has /set urgent on) keeps the notification sound
+    during quiet hours; every other message is silent then."""
     url = API.format(token=_env("TELEGRAM_BOT_TOKEN"), method=method)
     if method.startswith("send"):
-        data.setdefault("chat_id", _env("TELEGRAM_CHAT_ID"))
-        if quiet_now():
+        data.setdefault("chat_id", users.current_chat() or _env("TELEGRAM_CHAT_ID"))
+        if quiet_now() and not loud:
             data["disable_notification"] = "true"
     if isinstance(data.get("reply_markup"), dict):
         data["reply_markup"] = json.dumps(data["reply_markup"])
-    r = net.session.post(url, data=data, files=files, timeout=60, verify=net.VERIFY)
+    try:
+        r = net.session.post(url, data=data, files=files, timeout=60, verify=net.VERIFY)
+    except RequestException as ex:
+        raise RuntimeError(f"Telegram {method} request failed ({type(ex).__name__})") from None
     try:
         res = r.json()
     except ValueError:
         res = {}
     if not res.get("ok"):
         # Telegram's description says what's wrong (e.g. "chat not found", "Unauthorized")
-        raise RuntimeError(f"Telegram {method} failed ({r.status_code}): {res.get('description')}")
+        error = RuntimeError(f"Telegram {method} failed ({r.status_code}): {res.get('description')}")
+        # 400/403: Telegram rejected this request for good (too long, chat blocked...); retrying is futile
+        error.permanent = (res.get("error_code") or r.status_code) in (400, 403)
+        raise error from None
     return res
+
+
+def delivery_failure_label(error):
+    """Allowlisted diagnostics only: never log raw exceptions, API URLs or descriptions."""
+    text = str(error)
+    match = re.match(r"Telegram (sendPhoto|sendMessage) failed \((\d{3})\):", text)
+    if match:
+        description = text[match.end():].lower()
+        categories = (("too long", "text_too_long"), ("parse entities", "invalid_html"),
+                      ("too many requests", "rate_limited"), ("photo", "photo_rejected"),
+                      ("image", "photo_rejected"), ("button", "invalid_button"),
+                      ("url", "invalid_url"), ("unauthorized", "unauthorized"),
+                      ("forbidden", "forbidden"))
+        kind = next((label for phrase, label in categories if phrase in description), "api_rejected")
+        return f"{match[1]} HTTP {match[2]} {kind}"
+    if re.match(r"Telegram (sendPhoto|sendMessage) request failed", text):
+        return "Telegram transport failure"
+    return "listing sender RuntimeError"
 
 
 def throttle():
@@ -62,6 +91,27 @@ def _money(value, compact=False):
     return f"£{value:,.0f}"
 
 
+def rental_all_in(l):
+    """'~£1,812 all-in': rent plus bills, with ~ while any part is estimated."""
+    return f"{'~' if l.estimated and l.monthly_cost is not None else ''}{_money(l.monthly_cost)} all-in"
+
+
+def rental_bills_detail(l):
+    """'council tax B £131 · utilities ~£131'; names what is estimated or included."""
+    if not l.bills and not l.council_tax_monthly and not l.utilities_monthly:
+        return "bills included" if "bills" not in l.estimated else "bills ~£0 (estimate)"
+    parts = []
+    if l.council_tax_monthly:
+        parts.append(f"{l.council_tax_label or 'council tax'} {_money(l.council_tax_monthly)}")
+    else:
+        parts.append("council tax incl.")
+    if l.utilities_monthly:
+        parts.append(f"utilities {'~' if 'bills' in l.estimated else ''}{_money(l.utilities_monthly)}")
+    else:   # an estimate that came to £0 is not the same as bills being included in the rent
+        parts.append("utilities ~£0 (estimate)" if "bills" in l.estimated else "utilities incl.")
+    return " · ".join(parts)
+
+
 def finance_lines(l):
     def amount(value, component):
         return ("~" if component in l.estimated and value is not None else "") + _money(value)
@@ -69,10 +119,9 @@ def finance_lines(l):
     sc = amount(l.service_charge, "service charge")
     rent = amount(l.rent, "rent")
     if l.tenure == "rent" and l.bills is not None:
-        bills = "incl." if l.bills == 0 else amount(l.bills, "bills")
         move_in = f" · 📅 from {l.available}" if l.available else ""
-        return [f"{total} <i>(R: {rent} · Bills: {bills})</i>",
-                f"🔑 Private rent · 💰 <b>{_money(l.deposit, True)} dep</b>{move_in}"]
+        return [f"💷 <b>{_money(l.rent)} rent</b> · {rental_all_in(l)} <i>({rental_bills_detail(l)})</i>",
+                f"🔑 {e(l.scheme)} · 💰 <b>{_money(l.deposit, True)} dep</b>{move_in}"]
     if l.tenure == "rent":
         return [f"{total} <i>(R: {rent} · SC: {sc})</i>", "🔑 Rent · no mortgage needed"]
     share = f"{'~' if 'share %' in l.estimated else ''}{l.share_pct:g}%" if l.share_pct else "Share TBC"
@@ -83,6 +132,49 @@ def finance_lines(l):
     ]
 
 
+def _today():
+    return dt.date.today()
+
+
+def age_text(l, today=None):
+    """The portal's own listing age: 'Added today', 'Reduced yesterday', 'Added 3 days ago'."""
+    today = today or _today()
+    when = l.update_date if l.update_reason else None
+    verb = {"added": "Added", "reduced": "Reduced", "added_or_reduced": "Added/reduced"}.get(l.update_reason)
+    if not when and l.update_text and l.update_text_on == today.isoformat():
+        return l.update_text      # the portal's own vague phrase, only while it was read today
+    if not when:
+        when, verb = l.first_listed, "Added"
+    try:
+        days = (today - dt.date.fromisoformat(when)).days
+    except (TypeError, ValueError):
+        return ""
+    if days < 0:
+        return ""
+    return f"{verb} " + ("today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago")
+
+
+def portal_line(l, today=None):
+    """Age, letting agent and the agent's published number (plain text, never a call button)."""
+    age = age_text(l, today)
+    parts = [f"🕒 {e(age)}" if age else "", f"🏢 {e(l.agent[:60])}" if l.agent else "",
+             f"☎️ {e(l.agent_phone[:24])}" if l.agent_phone else ""]
+    return " · ".join(p for p in parts if p)
+
+
+def move_in_line(l):
+    """WP3 move-in fit against the person's /profile movein window (VPS only; "" otherwise)."""
+    if l.tenure != "rent":
+        return ""
+    try:
+        if not users.enabled():
+            return ""
+    except Exception:
+        return ""
+    from . import renter
+    return renter.fit_line(l.available)
+
+
 def facts_line(l):
     area = f" ({l.floor_area_m2:g} m²" if l.floor_area_m2 else ""
     if area:
@@ -90,8 +182,12 @@ def facts_line(l):
     lease = "📜 Lease: TBC" if l.lease_years is None else f"📜 <b>{l.lease_years}y lease</b>"
     if l.lease_years is not None and l.lease_years < config.SHORT_LEASE_YEARS:
         lease += " ⚠️"
-    if l.scheme == PRIVATE_RENT:   # a tenant doesn't take on the lease
-        return f"🛏️ <b>{l.bedrooms} bed</b>{area} · {e(l.scheme)} ({e(l.source)})"
+    if l.tenure == "rent":   # a tenant doesn't take on the lease
+        note = "" if l.scheme == PRIVATE_RENT else " · ℹ️ income caps apply"
+        if "location" in l.estimated:
+            note += " · Approx. location; commute/crime estimated"
+        beds = "Studio" if l.studio else f"{l.bedrooms} bed"
+        return f"🛏️ <b>{beds}</b>{area} · {e(l.scheme)} ({e(l.source)}){note}"
     return f"🛏️ <b>{l.bedrooms} bed</b>{area} · {lease} · {e(l.scheme[:40])} ({e(l.source)})"
 
 
@@ -112,8 +208,13 @@ def crime_label(l):
     return f"{band} ({l.crime_score})"
 
 
+PLACE_HEADROOM = 120
+
+
 def format_listing(l, reason="new", rank=None, flags=""):
     head = {"drop": "📉 <b>Price drop</b>\n", "saved": "❤️ <b>Saved listing changed</b>\n"}.get(reason, "")
+    if getattr(l, "urgency", None) == "top":
+        head = "⚡ <b>Top match</b> · act fast\n" + head
     title = [f"#{rank}"] if rank else []
     if l.area_name or l.outcode:
         title.append(e(f"{l.area_name} ({l.outcode})" if l.area_name else l.outcode))
@@ -121,7 +222,13 @@ def format_listing(l, reason="new", rank=None, flags=""):
     lines = [head + "<b>" + " · ".join(title) + (" " + e(flags) if flags else "") + "</b>"]
     lines += finance_lines(l)
     lines.append(facts_line(l))
+    if portal_line(l):
+        lines.append(portal_line(l))
+    if move_in_line(l):
+        lines.append(move_in_line(l))
     lines.append(commute_line(l))
+    if getattr(l, "ai_summary", None):
+        lines.append(f"ℹ️ <i>{e(l.ai_summary)}</i>")
     tags = []
     if getattr(l, "match_score", None) and l.match_score >= 70:
         reason_txt = f" ({l.match_reasons[0]})" if getattr(l, "match_reasons", None) else ""
@@ -138,59 +245,128 @@ def format_listing(l, reason="new", rank=None, flags=""):
     lines.append(" · ".join(tags))
     if l.estimated:
         lines.append("<i>est. " + e(", ".join(l.estimated)) + "</i>")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    place = getattr(l, "place_line", "")
+    # Optional nearby-places line: only when the card stays one message with room to spare (send_card
+    # splits above 1,024 UTF-16 units of raw HTML; the header-unavailable note adds up to ~70 more).
+    if place and tgtext.units(text + "\n" + place) + PLACE_HEADROOM <= tgtext.CAPTION:
+        text += "\n" + place
+    return text
 
 
 def listing_keyboard(l, saved=False):
     sid = l.short_id
-    return {"inline_keyboard": [
+    rows = [
         [{"text": "🩶 Saved" if saved else "❤️ Save", "callback_data": f"s:{sid}"},
          {"text": "👎 Hide", "callback_data": f"h:{sid}"},
          {"text": "🔕 Hide building", "callback_data": f"d:{sid}"}],
-        [{"text": "🔗 Open listing", "url": l.url}],
-    ]}
+    ]
+    if l.tenure == "rent":
+        try:
+            if users.enabled():
+                rows += action_rows(l.key, sid)
+        except Exception:
+            pass
+    rows.append([{"text": "🔗 Open listing", "url": l.url}])
+    return {"inline_keyboard": rows}
+
+
+def action_rows(key, sid):
+    """WP3 rows on a rental card (VPS only): the pipeline stage row, then enquiry draft and photos."""
+    from . import tracker
+    try:
+        stage = tracker.stage_of(key)
+    except Exception:
+        stage = "new"
+    first = (tracker.card_row(stage, sid) if stage in tracker.STAGES
+             else [{"text": "✉️ Enquired", "callback_data": f"e:{sid}"}])
+    return [first, [{"text": "✍️ Enquiry text", "callback_data": f"q:{sid}"},
+                    {"text": "📷 More photos", "callback_data": f"m:{sid}"}]]
 
 
 # ---------- senders ----------
 
+def _loud(l):
+    """A top match is loud during quiet hours only when its person turned /set urgent on."""
+    if getattr(l, "urgency", None) != "top":
+        return False
+    try:
+        if not users.enabled():
+            return False
+    except Exception:
+        return False
+    from . import renter
+    try:
+        return renter.urgent_on()
+    except Exception:
+        return False
+
+
 def send_listing(l, reason="new"):
     text = format_listing(l, reason)
     kb = listing_keyboard(l, saved=reason == "saved")
-    jpeg = collage.build(l)
+    shown = []
+    jpeg = collage.build(l, sources=shown)
     if not jpeg:
         text += "\n📷 Header unavailable · use Open listing to view the media"
-    return send_card(jpeg, text, kb, "🏠 " + e(l.address[:90]))
+    result = send_card(jpeg, text, kb, "🏠 " + e(l.address[:90]), loud=_loud(l))
+    remember_photos(l.key, result, shown if jpeg else [])
+    return result
 
 
-def send_card(jpeg, text, keyboard, short_caption):
+def remember_photos(key, result, urls):
+    """Record which listing photos the card just sent (``result``: its sendMessage/sendPhoto reply)
+    showed, so its 📷 More photos button sends exactly the others. Best effort: a card is never
+    held back by this."""
+    if not users.enabled():
+        return
+    try:
+        message_id = result["result"]["message_id"]
+        if type(message_id) is int:
+            from . import tracker
+            tracker.record_shown(key, message_id, urls)
+    except Exception:
+        pass
+
+
+def send_card(jpeg, text, keyboard, short_caption, loud=False):
+    extra = {"loud": True} if loud else {}
     if jpeg and len(text.encode("utf-16-le")) // 2 <= 1024:
-        return send_photo_bytes(jpeg, text, keyboard)
+        return send_photo_bytes(jpeg, text, keyboard, **extra)
     if jpeg:
-        send_photo_bytes(jpeg, short_caption)
+        send_photo_bytes(jpeg, short_caption, **extra)
         throttle()
-    return send_text(text, keyboard)
+    return send_text(text, keyboard, **extra)
 
 
-def send_text(text, reply_markup=None, silent=False):
-    data = {"text": text, "parse_mode": "HTML", "disable_web_page_preview": "true"}
-    if reply_markup:
-        data["reply_markup"] = reply_markup
-    if silent:
-        data["disable_notification"] = "true"
-    return _call("sendMessage", **data)
+def send_text(text, reply_markup=None, silent=False, loud=False):
+    """One message, or several when the text is over Telegram's 4,096 visible UTF-16 units (cut at
+    line breaks, tags kept balanced; the buttons go on the last). Returns the last reply."""
+    pieces = tgtext.split_html(text)
+    for i, piece in enumerate(pieces):
+        data = {"text": piece, "parse_mode": "HTML", "disable_web_page_preview": "true"}
+        if reply_markup and i == len(pieces) - 1:
+            data["reply_markup"] = reply_markup
+        if silent:
+            data["disable_notification"] = "true"
+        result = _call("sendMessage", **data, **({"loud": True} if loud else {}))
+    return result
 
 
-def send_photo_bytes(jpeg, caption="", reply_markup=None):
+def send_photo_bytes(jpeg, caption="", reply_markup=None, loud=False):
+    extra = {"loud": True} if loud else {}
     return _call("sendPhoto", files={"photo": ("top.jpg", jpeg, "image/jpeg")},
-                 caption=caption, parse_mode="HTML", reply_markup=reply_markup)
+                 caption=caption, parse_mode="HTML", reply_markup=reply_markup, **extra)
 
 
 # ---------- report ----------
 
 def _short_line(l, flags):
     est = " (est.)" if l.estimated else ""
+    money = (f"{_money(l.rent)} rent · {rental_all_in(l)}" if l.tenure == "rent" and l.bills is not None
+             else f"£{l.monthly_cost:,.0f}/mo{est}")
     return (f'<a href="{e(l.url)}"><b>{e(l.address[:70])}</b></a> {flags}\n'
-            f'💷 £{l.monthly_cost:,.0f}/mo{est} · 🛏 {l.bedrooms} bed · '
+            f'💷 {money} · 🛏 {l.bedrooms} bed · '
             f'⏱ {l.travel_minutes} min · 🛡 {crime_label(l)}').rstrip()
 
 
@@ -201,16 +377,19 @@ def _group_line(group, flags_of, map_url=None):
     first = min(group, key=lambda l: l.monthly_cost)
     flags = " ".join(sorted({f for l in group for f in flags_of(l).split()}))
     est = " · includes estimates" if any(l.estimated for l in group) else ""
+    all_in = " all-in" if all(l.tenure == "rent" and l.bills is not None for l in group) else ""
+    compare = (f' · <a href="{e(map_url or config.MAP_URL)}">Compare all on map</a>'
+               if map_url or config.MAP_URL else "")
     return (f"<b>{e(first.address[:70])}</b> · {len(group)} homes {flags}\n"
-            f"💷 £{costs[0]:,.0f}–£{costs[-1]:,.0f}/mo · 🛏 {bed_txt}{est}\n"
-            f'<a href="{e(first.url)}">Open cheapest home</a> · '
-            f'<a href="{e(map_url or config.MAP_URL)}">Compare all on map</a>').rstrip()
+            f"💷 £{costs[0]:,.0f}–£{costs[-1]:,.0f}/mo{all_in} · 🛏 {bed_txt}{est}\n"
+            f'<a href="{e(first.url)}">Open cheapest home</a>{compare}').rstrip()
 
 
 def _chunk(blocks, limit=3800):
+    # UTF-16 units of the raw HTML: never less than what Telegram counts, so a chunk always fits
     chunks, cur = [], ""
     for b in blocks:
-        if cur and len(cur) + len(b) + 1 > limit:
+        if cur and tgtext.units(cur) + tgtext.units(b) + 1 > limit:
             chunks.append(cur)
             cur = ""
         cur += b + "\n"
@@ -229,11 +408,13 @@ def report_messages(top, rest, saved, title, flags_of, map_url=None):
     if matches:
         cheapest = min(matches.values(), key=lambda l: l.monthly_cost)
         fastest = min(matches.values(), key=lambda l: l.travel_minutes)
-        title += (f"\n💷 From <b>£{cheapest.monthly_cost:,.0f}/mo</b> · "
+        all_in = " all-in" if cheapest.tenure == "rent" and cheapest.bills is not None else ""
+        title += (f"\n💷 From <b>£{cheapest.monthly_cost:,.0f}/mo</b>{all_in} · "
                   f"⏱ Fastest <b>{fastest.travel_minutes} min</b>")
     else:
         title += "\nNo homes matched your filters this time."
-    title += f'\n\n<a href="{e(map_url)}">🗺 Browse photos, filter and compare all homes</a>'
+    if map_url:
+        title += f'\n\n<a href="{e(map_url)}">🗺 Browse photos, filter and compare all homes</a>'
     out = [(title, None)]
     saved_keys = {l.key for l in saved}
     for rank, l in enumerate(top, 1):
@@ -247,10 +428,11 @@ def report_messages(top, rest, saved, title, flags_of, map_url=None):
         blocks += [_short_line(l, flags_of(l)) + "\n" for l in saved]
     # Private rentals cost more than most shared-ownership homes, so they get their own section
     # instead of never reaching "the cheapest places" below.
-    rentals = sorted((l for l in rest if l.scheme == PRIVATE_RENT), key=ranking.score)
-    rest = [l for l in rest if l.scheme != PRIVATE_RENT]
+    rentals = sorted((l for l in rest if l.tenure == "rent"), key=ranking.score)
+    rest = [l for l in rest if l.tenure != "rent"]
     if rentals:
-        blocks.append(f"🔑 <b>Private rentals · {len(rentals)}</b>\n"
+        kind = "Private rentals" if all(l.scheme == PRIVATE_RENT for l in rentals) else "Rentals"
+        blocks.append(f"🔑 <b>{kind} · {len(rentals)}</b>\n"
                       f"Rent + bills, best {min(RENTALS_SHOWN, len(rentals))} first\n")
         blocks += [_short_line(l, flags_of(l)) + "\n" for l in rentals[:RENTALS_SHOWN]]
     if rest:

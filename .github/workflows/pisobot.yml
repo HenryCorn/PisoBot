@@ -27,7 +27,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: pisobot
@@ -35,6 +35,8 @@ concurrency:
 
 jobs:
   run:
+    # Retired: the Pi watcher is the sole poller; even manual dispatch must not run this job.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

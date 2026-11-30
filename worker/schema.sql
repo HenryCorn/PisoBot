@@ -20,3 +20,18 @@ CREATE TABLE IF NOT EXISTS feedback (
     created_at TEXT NOT NULL,
     PRIMARY KEY (key, action, reason)
 );
+-- VPS only: people sharing the bot and their search parameters (JSON). The owner is TELEGRAM_CHAT_ID.
+CREATE TABLE IF NOT EXISTS users (
+    chat_id TEXT PRIMARY KEY,
+    name TEXT,
+    username TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    params TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT
+);
+-- VPS only: one filtering-stage diagnostic per profile/run, including incomplete scans.
+CREATE TABLE IF NOT EXISTS rental_funnel (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    stats TEXT NOT NULL
+);
