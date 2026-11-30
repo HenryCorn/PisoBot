@@ -61,6 +61,11 @@ Neither helper reacquires the maintenance lock in these modes.
 Ciphertext is retained under `/var/backups/pisobot/autodeploy`; manage that
 retention separately under the existing off-box backup policy.
 
+Until an off-box host exists, `PISOBOT_BACKUP_LOCAL_ONLY=1` (with no
+`PISOBOT_BACKUP_TARGET`) keeps the encrypted, checksum-verified and
+restore-tested archive on the Pi only, retaining the five newest. That guards
+against a bad release, not against losing the SD card.
+
 Required existing backup settings: `PISOBOT_EXPECT_HOST`, age recipients and
 restore-test identity, SSH target and private remote directory. No secret
 values are shipped here. The installed migration kit must include the reviewed

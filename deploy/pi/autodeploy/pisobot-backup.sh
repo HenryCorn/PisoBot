@@ -17,8 +17,29 @@ source "$KIT/common.bash"
 guard_host
 guard_storage
 guard_stopped
+[[ -n "${PISOBOT_AGE_RECIPIENTS:-}" && -n "${PISOBOT_AGE_IDENTITY:-}" ]] ||
+    die "Configure encryption recipients and restore-test identity."
+if [[ -z "${PISOBOT_BACKUP_TARGET:-}" && "${PISOBOT_BACKUP_LOCAL_ONLY:-0}" == 1 ]]; then
+    # No off-box host yet: keep a verified, restore-tested encrypted copy on the Pi.
+    # It protects against a bad release, not against losing the SD card.
+    install -d -m 700 /var/backups/pisobot/autodeploy
+    WORK="$(mktemp -d /var/backups/pisobot/autodeploy/deploy.XXXXXXXX)"
+    NAME="pisobot-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    ARCHIVE="$WORK/$NAME.age"
+    bash "$KIT/vps-export.sh" --quiesced --archive "$ARCHIVE"
+    verify_checksum "$ARCHIVE"
+    bash "$KIT/pi-import.sh" --restore-test --archive "$ARCHIVE"
+    touch "$WORK/RESTORE-VERIFIED"
+    # Keep the five newest verified local copies.
+    mapfile -t OLD < <(ls -1dt /var/backups/pisobot/autodeploy/deploy.* | tail -n +6)
+    for dir in "${OLD[@]}"; do
+        [[ -f "$dir/RESTORE-VERIFIED" ]] && rm -rf -- "$dir"
+    done
+    note "AUTO-DEPLOY BACKUP OK (LOCAL ONLY): encrypted copy restore-tested at $ARCHIVE."
+    exit 0
+fi
 [[ -n "${PISOBOT_BACKUP_TARGET:-}" && -n "${PISOBOT_BACKUP_DIR:-}" ]] ||
-    die "Configure the existing off-box backup target."
+    die "Configure the existing off-box backup target, or set PISOBOT_BACKUP_LOCAL_ONLY=1."
 [[ "$PISOBOT_BACKUP_TARGET" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._-]*$ ]] ||
     die "Invalid backup SSH target."
 [[ "$PISOBOT_BACKUP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "$PISOBOT_BACKUP_DIR" != *..* ]] ||
