@@ -88,6 +88,67 @@ class FetchChainTests(unittest.TestCase):
                 self.assertIn("Listing", net.page("https://portal.example"))
             self.assertEqual(get.call_count, 2)
 
+    def test_aws_waf_202_and_405_captcha_raise_fetch_blocked_in_legacy_and_plain(self):
+        waf_html = (
+            "<!DOCTYPE html><html><head><title></title>"
+            "<script>window.gokuProps = {\"key\": \"abc\"};</script>"
+            "<script src=\"https://fefa.eu-west-1.token.awswaf.com/challenge.js\"></script>"
+            "</head><body></body></html>"
+        )
+        cases = [
+            ("202_empty", response(202, body="", headers={"x-amzn-waf-action": "challenge"})),
+            ("202_waf_html", response(202, body=waf_html, headers={"x-amzn-waf-action": "challenge"})),
+            ("405_captcha", response(405, body="<html>captcha</html>", headers={"x-amzn-waf-action": "captcha"})),
+        ]
+        for label, blocked in cases:
+            with self.subTest(mode="plain", case=label):
+                net._hosts.clear()
+                with patch.object(net.session, "get", return_value=blocked) as get, \
+                        patch.object(net.time, "monotonic", return_value=100):
+                    with self.assertRaises(net.FetchBlocked) as ctx:
+                        net.page("https://portal.example/search")
+                    self.assertIs(ctx.exception.response, blocked)
+                    self.assertEqual(net._hosts["portal.example"].cooldown, 400)
+                    self.assertEqual(get.call_count, 1)
+            with self.subTest(mode="legacy", case=label), \
+                    patch.dict(os.environ, {"DECODO_AUTH_TOKEN": ""}, clear=False):
+                os.environ.pop("FETCH_CHAIN", None)
+                with patch.object(net.session, "get", return_value=blocked) as get, \
+                        patch.object(net.time, "sleep") as sleep:
+                    with self.assertRaises(net.FetchBlocked) as ctx:
+                        net.page("https://portal.example/search", retries=3)
+                    self.assertIs(ctx.exception.response, blocked)
+                    self.assertEqual(get.call_count, 1)
+                    sleep.assert_not_called()
+
+        # Plain 200 carrying AWS WAF challenge script is also detected as interstitial;
+        # plain 405 without x-amzn-waf-action remains a regular HTTPError.
+        net._hosts.clear()
+        with patch.object(net.session, "get", return_value=response(200, body=waf_html)):
+            with self.assertRaises(net.FetchBlocked):
+                net.page("https://portal.example/search")
+        net._hosts.clear()
+        with patch.object(net.session, "get", return_value=response(405, body="Method Not Allowed")):
+            with self.assertRaises(requests.HTTPError) as ctx:
+                net.page("https://portal.example/search")
+            self.assertNotIsInstance(ctx.exception, net.FetchBlocked)
+
+    def test_clear_cooldown_allows_single_retry_and_restores_cooldown_on_repeat_block(self):
+        blocked = response(202, body="", headers={"x-amzn-waf-action": "challenge"})
+        with patch.object(net.session, "get", side_effect=[blocked, blocked, response()]) as get, \
+                patch.object(net.time, "monotonic", return_value=100):
+            with self.assertRaises(net.FetchBlocked):
+                net.page("https://portal.example/a")
+            self.assertEqual(net._hosts["portal.example"].cooldown, 400)
+            net.clear_cooldown("portal.example")
+            self.assertEqual(net._hosts["portal.example"].cooldown, 0)
+            with self.assertRaises(net.FetchBlocked):
+                net.page("https://portal.example/a")
+            self.assertEqual(net._hosts["portal.example"].cooldown, 400)
+            net.clear_cooldown("portal.example")
+            self.assertIn("Listing", net.page("https://portal.example/a"))
+            self.assertEqual(get.call_count, 3)
+
     def test_fallthrough_only_for_blocks(self):
         os.environ.update(FETCH_CHAIN="plain,decodo", DECODO_AUTH_TOKEN="test-token")
         for body in ("", "<title>Just a moment...</title>", '<form id="challenge-form">Please wait</form>'):

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from requests import RequestException
 
 from . import (archive, cache, collage, config, costs, d1, enrich, extract, intelligence, mapgen, models, places,
-               prefs, ranking, renter, rental_text, taste, telegram, tracker, users)
+               prefs, ranking, renter, rental_text, taste, telegram, tracker, users, waf)
 from .sources import lq, nhg, onthemarket, openrent, otm_rent, rightmove, sharetobuy, spareroom, zoopla
 from .sources import detail_fields, private_rent_costs
 
@@ -343,21 +343,22 @@ def run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=Fa
         watch=False, baseline=False, stop_event=None, prefetched=None):
     args = (selected, dry_run, verbose, report, preview_dir, scheduled, rentals, watch, baseline, stop_event,
             prefetched)
-    if os.environ.get("STORAGE") == "local":
-        with run_lock():
-            if rentals and users.current() is None:
-                person = users.owner()
-                if prefetched is None:
-                    for source in selected:
-                        cache.put("rent_search", source, {})
-                    with users.criteria(users.fetch_params(person)):
-                        prefetched = fetch_sources(selected, stop_event)
-                    if not dry_run:
-                        archive_adverts(prefetched[0])
-                with users.use(person), users.criteria(person.params):
-                    return _run(*args[:-1], prefetched=prefetched)
-            return _run(*args)
-    return _run(*args)
+    with waf.cycle():
+        if os.environ.get("STORAGE") == "local":
+            with run_lock():
+                if rentals and users.current() is None:
+                    person = users.owner()
+                    if prefetched is None:
+                        for source in selected:
+                            cache.put("rent_search", source, {})
+                        with users.criteria(users.fetch_params(person)):
+                            prefetched = fetch_sources(selected, stop_event)
+                        if not dry_run:
+                            archive_adverts(prefetched[0])
+                    with users.use(person), users.criteria(person.params):
+                        return _run(*args[:-1], prefetched=prefetched)
+                return _run(*args)
+        return _run(*args)
 
 
 def archive_adverts(listings, via="head", sweep_id=None):

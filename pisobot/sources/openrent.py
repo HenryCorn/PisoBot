@@ -1,4 +1,4 @@
-"""OpenRent's public search, without JavaScript execution or challenge bypass.
+"""OpenRent's public search (plain HTTP by default; optional OPENRENT_WAF_BROWSER=1 token minter).
 
 Schema verified against /properties-to-rent/london and /properties-to-rent/oxford-circus:
 the HTML embeds parallel numeric arrays for ALL results, not just its 20 cards.
@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from .. import cache, config, net, rental_text
+from .. import cache, config, net, rental_text, waf
 from ..models import Listing
 from . import (PRIVATE_RENT, apply_rent_details, cached_search, detail_fields, min_bedrooms,
                money, private_rent_costs, studios_wanted, text)
@@ -152,8 +152,8 @@ def _listing(card, row):
 
 
 def _cards(identifiers):
-    cards = json.loads(net.page(f"{BASE}/search/propertiesbyid",
-                               params=[("ids", identifier) for identifier in identifiers]))
+    cards = json.loads(waf.page(f"{BASE}/search/propertiesbyid",
+                                params=[("ids", identifier) for identifier in identifiers]))
     if not isinstance(cards, list) or not all(isinstance(card, dict) for card in cards):
         raise ValueError("OpenRent card endpoint returned an invalid response")
     return cards
@@ -165,7 +165,7 @@ def _search_snapshot():
     params = {"term": "Oxford Circus", "latn": config.TARGET_LAT, "lngn": config.TARGET_LNG,
               "area": math.ceil(config.RENT_SEARCH_MILES * 1.609344), "searchType": "km",
               "prices_max": int(config.MAX_RENT), "bedrooms_min": min_bedrooms()}
-    html = net.page(f"{BASE}/properties-to-rent/oxford-circus", params=params)
+    html = waf.page(f"{BASE}/properties-to-rent/oxford-circus", params=params)
     rows = _index(html)
     limit = config.RENT_MAX_PAGES * PAGE_SIZE
     if len(rows) > limit:
@@ -195,14 +195,15 @@ def _search_snapshot():
 
 
 def search():
-    for attempt in range(2):
-        try:
-            return _search_snapshot()
-        except _MetadataMismatch as error:
-            if attempt:
-                raise
-            print(f"{error}; refreshing the search snapshot once (partial results discarded)",
-                  file=sys.stderr)
+    with waf.cycle():
+        for attempt in range(2):
+            try:
+                return _search_snapshot()
+            except _MetadataMismatch as error:
+                if attempt:
+                    raise
+                print(f"{error}; refreshing the search snapshot once (partial results discarded)",
+                      file=sys.stderr)
 
 
 def fetch():
@@ -310,6 +311,7 @@ def _bills_kind(listing):
 
 
 def refine(listing):
+    listing.detail_unavailable = False  # ephemeral retry signal, never a market fact
     hit = cache.get("orent_detail", listing.id) or {}
     if "search_bills_kind" not in hit and "search_bills" in hit:   # entries cached before per-person bills
         hit["search_bills_kind"] = ("included" if hit["search_bills"] == 0
@@ -324,9 +326,12 @@ def refine(listing):
                else None)
     if details is None:
         try:
-            details = _details(net.page(listing.url), listing.id)
+            with waf.cycle():
+                details = _details(waf.page(listing.url), listing.id)
         except (RequestException, ValueError) as ex:
             print(f"OpenRent detail unavailable for {listing.id}: {type(ex).__name__}", file=sys.stderr)
+            response = getattr(ex, "response", None)
+            listing.detail_unavailable = response is None or response.status_code not in (404, 410)
             return False
         cache.put("orent_detail", listing.id, {
             "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "details": details,

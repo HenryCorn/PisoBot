@@ -12,7 +12,7 @@ import time
 
 from requests import RequestException
 
-from . import archive, cache, config, d1, main as pipeline, net, sweep, telegram, users
+from . import archive, cache, config, d1, main as pipeline, net, sweep, telegram, users, waf
 
 log = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ class Watcher:
         report_chat = str(chat_id) if chat_id is not None else people[0].chat_id
         totals, errors = {"matches": 0, "complete": True, "people": {}, "degraded": 0}, []
         alert_budgets = {p.chat_id: pipeline.new_alert_budget() for p in people}
-        with pipeline.locked():
+        with pipeline.locked(), waf.cycle():
             for params, group in users.search_groups(people):
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError("PisoBot is stopping")

@@ -24,14 +24,22 @@ session.headers.update({"User-Agent": UA, "Accept-Language": "en-GB,en;q=0.9"})
 log = logging.getLogger(__name__)
 
 
+def _waf_blocked(response):
+    return response.status_code == 202 or bool(response.headers.get("x-amzn-waf-action"))
+
+
 def get(url, params=None, retries=3, **kw):
     for attempt in range(retries):
         try:
             r = session.get(url, params=params, timeout=30, verify=VERIFY, **kw)
+            if _waf_blocked(r):
+                raise FetchBlocked(f"Blocked response ({r.status_code}) for {url}", response=r)
             if r.status_code in (429, 500, 502, 503, 504):
                 raise requests.HTTPError(f"{r.status_code} for {url}")
             r.raise_for_status()
             return r
+        except FetchBlocked:
+            raise
         except requests.RequestException:
             if attempt == retries - 1:
                 raise
@@ -98,9 +106,19 @@ def _interstitial(html):
                            r"checking your browser[.!…]*|access denied|robot check)\s*$",
                            title[1], re.I):
         return True
+    if re.search(r"awswaf\.com|window\.gokuProps", html, re.I):
+        return True
     # Background /cdn-cgi/challenge-platform/scripts/jsd/main.js is also present
     # on valid Foxtons pages; only an actual challenge form is a block signal.
     return bool(re.search(r'<form\b[^>]*\bid=["\']challenge-form["\']', html, re.I))
+
+
+def clear_cooldown(host):
+    with _hosts_lock:
+        state = _hosts.get((host or "").lower())
+    if state is not None:
+        with state.lock:
+            state.cooldown = 0
 
 
 def _retry_after(value):
@@ -132,7 +150,7 @@ def _plain_request(url, gap):
         try:
             response = session.get(url, timeout=30, verify=VERIFY, allow_redirects=False)
             log.info("portal_fetch host=%s tier=plain status=%s", host, response.status_code)
-            if response.status_code in (403, 429, 503) or (
+            if _waf_blocked(response) or response.status_code in (403, 429, 503) or (
                     response.status_code < 300 and _interstitial(response.text)):
                 state.cooldown = time.monotonic() + _retry_after(response.headers.get("Retry-After"))
                 log.warning("portal_block host=%s status=%s", host, response.status_code)
