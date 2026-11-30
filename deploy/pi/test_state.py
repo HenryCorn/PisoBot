@@ -472,7 +472,15 @@ class EnvTests(Base):
         kit.env_check(self.write(["# comment", "", *self.lines(
             "MAX_USERS=2", "WATCH_INTERVAL_MIN=30", "DASHBOARD=1", "PLACE_TILES=1",
             "ANTHROPIC_API_KEY=synthetic", "DEEP_SWEEP_HOURS=12", "EXTRACT_DAILY_LIMIT=400",
+            "OPENRENT_WAF_BROWSER=1", "OPENRENT_WAF_TIMEOUT_S=20",
+            "OPENRENT_CHROMIUM_BIN=/usr/lib/chromium/chromium",
         )]), self.state)
+
+    def test_custom_chromium_binary_is_refused_without_echoing_its_value(self):
+        with self.assertRaises(ValueError) as caught:
+            kit.env_check(self.write(self.lines("OPENRENT_CHROMIUM_BIN=/tmp/untrusted-binary")), self.state)
+        self.assertIn("system Chromium binary", str(caught.exception))
+        self.assertNotIn("/tmp/untrusted-binary", str(caught.exception))
 
     def test_names_the_application_does_not_read_are_refused_without_echoing_values(self):
         for name in ("PYTHONPATH", "LD_PRELOAD", "PATH", "INSECURE_SSL", "SOMETHING_NEW"):

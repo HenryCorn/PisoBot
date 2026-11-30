@@ -486,7 +486,8 @@ ALLOWED_ENV = frozenset("""
     EXTRACT_DAILY_LIMIT EXTRACT_DISABLE EXTRACT_MAX_TOKENS EXTRACT_MODEL EXTRACT_TIMEOUT_S
     FETCH_CHAIN FETCH_MIN_GAP_S HEALTHCHECK_URL
     MAP_TILE_URL MAP_URL MAX_ALERTS_PER_RUN MAX_ALL_IN MAX_CRIME_SCORE MAX_DEPOSIT MAX_MONTHLY_COST MAX_RENT
-    MAX_TRAVEL_MINUTES MAX_USERS MIN_BEDROOMS MORTGAGE_RATE MORTGAGE_YEARS PISOBOT_STATE_DIR PLACE_TILES
+    MAX_TRAVEL_MINUTES MAX_USERS MIN_BEDROOMS MORTGAGE_RATE MORTGAGE_YEARS
+    OPENRENT_CHROMIUM_BIN OPENRENT_WAF_BROWSER OPENRENT_WAF_TIMEOUT_S PISOBOT_STATE_DIR PLACE_TILES
     PREFERRED_DEPOSIT PRICE_DROP_ALERT
     RENT_BILLS_ESTIMATE RENT_COUNCIL_TAX_ESTIMATE RENT_MAX_PAGES RENT_MIN RENT_MIN_AREA_M2 RENT_REFRESH_HOURS
     RENT_REFRESH_MINUTES RENT_SEARCH_MILES REPORT_TOP_N SEARCH_RADIUS_KM SO_RENT_RATE STORAGE TELEGRAM_BOT_TOKEN
@@ -512,6 +513,8 @@ def env_check(env, state):
         parts = shlex.split(raw)
         require(len(parts) <= 1, "Unsupported environment file quoting")
         values[name] = parts[0] if parts else ""
+    require(values.get("OPENRENT_CHROMIUM_BIN", "") in ("", "/usr/lib/chromium/chromium"),
+            "Environment requires the system Chromium binary")
     require(values.get("STORAGE") == "local", "Environment requires STORAGE=local")
     require(values.get("FETCH_CHAIN") == "plain", "Environment requires FETCH_CHAIN=plain")
     require(values.get("PISOBOT_STATE_DIR") == str(state), "Environment state path does not match destination")
