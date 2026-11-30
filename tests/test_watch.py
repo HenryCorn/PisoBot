@@ -1,0 +1,346 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from requests import ConnectionError
+
+from pisobot import cache, config, d1, main, telegram, watch
+from pisobot.models import Listing
+
+
+def home(i=1, cost=1500):
+    return Listing("rm", str(i), f"https://example.com/{i}", f"Home {i}", 1, "Private rent",
+                   tenure="rent", rent=cost - 280, monthly_cost=cost, deposit=1500,
+                   lat=51.50 + i * 0.02, lng=-0.18, travel_minutes=25, crime_score=30)
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        for target in (
+            patch.dict(os.environ, {"STORAGE": "local", "PISOBOT_STATE_DIR": self.tmp.name,
+                                    "HEALTHCHECK_URL": ""}),
+            patch.object(main, "STATE_DIR", self.tmp.name),
+            patch.object(main, "SEEN_PATH", str(self.state / "seen.json")),
+            patch.object(cache, "PATH", str(self.state / "cache.json")),
+            patch.object(cache, "_data", {}),
+            patch.object(config, "DEEP_SWEEP_HOURS", 0),     # these tests never sweep (it would fetch)
+            patch.object(main.enrich, "geocode"),
+            patch.object(main.enrich, "assign_crime_percentiles"),
+            patch.object(main, "passes_basic", return_value=None),
+            patch.object(main, "passes_area", return_value=None),
+            patch.object(main, "_ensure_photos"),
+            patch.object(telegram, "throttle"),
+            patch("sys.stdout"),
+            patch("sys.stderr"),
+        ):
+            target.start()
+            self.addCleanup(target.stop)
+        self.fetch = self.enterContext(patch.object(main.SOURCES["rm"], "fetch", return_value=[home()]))
+        self.send = self.enterContext(patch.object(telegram, "send_listing"))
+        self.text = self.enterContext(patch.object(telegram, "send_text"))
+        self.watcher = watch.Watcher(["rm"])
+
+    def test_baseline_then_new_and_drop_survive_restart_without_duplicates(self):
+        self.watcher.cycle()
+        self.send.assert_not_called()
+        self.text.assert_called_once()
+        self.assertIn("1 current matches", self.text.call_args.args[0])
+        self.assertEqual(watch._meta("watch_initialized"), "1")
+        self.fetch.return_value = [home(cost=1450), home(2)]
+        watch.Watcher(["rm"]).cycle()
+        self.assertEqual({(call.args[0].key, call.args[1]) for call in self.send.call_args_list},
+                         {("rm:1", "drop"), ("rm:2", "new")})
+        self.send.reset_mock()
+        watch.Watcher(["rm"]).cycle()
+        self.send.assert_not_called()
+        self.text.assert_called_once()
+        self.assertEqual(main.load_seen()["rm:1"]["cost"], 1450)
+
+    def test_nearby_equal_price_rentals_keep_distinct_ids_but_not_repeated_ids(self):
+        first, second, other_portal = home(), home(2), home(3)
+        second.lat = other_portal.lat = first.lat
+        other_portal.source = "otmr"
+        self.fetch.return_value = [first, second, second]
+        with patch.object(main.SOURCES["otmr"], "fetch", return_value=[other_portal]):
+            watcher = watch.Watcher(["rm", "otmr"])
+            self.assertEqual(watcher.cycle()["matches"], 3)
+            self.assertEqual(set(main.load_seen()), {"rm:1", "rm:2", "otmr:3"})
+            watcher.cycle()
+        self.send.assert_not_called()
+        self.text.assert_called_once()
+
+    def test_old_similar_history_does_not_suppress_a_new_rental_id(self):
+        self.watcher.cycle()
+        seen = main.load_seen()
+        seen["rm:1"]["last"] = "2020-01-01"
+        main.save_seen(seen)
+        new = home(2)
+        new.lat = home().lat
+        self.fetch.return_value = [new]
+        self.watcher.cycle()
+        self.assertEqual(self.send.call_args.args[0].key, "rm:2")
+        self.send.reset_mock()
+        watch.Watcher(["rm"]).cycle()
+        self.send.assert_not_called()
+
+    def test_funnel_counts_survive_reopening_and_include_hidden_and_duplicate_ids(self):
+        first = home()
+        self.fetch.return_value = [first, home(2), home(3), first]
+        d1.query("INSERT INTO hidden (key) VALUES (?)", first.key)
+        scheme = home(4)
+        scheme.source = "lq"
+        with patch.object(main, "passes_basic", side_effect=lambda l, **kw: {"2": "keywords", "3": "cost"}.get(l.id)), \
+                patch.object(main.SOURCES["lqr"], "fetch", return_value=[scheme]):
+            watch.Watcher(["rm", "lqr"]).cycle()
+        rows = d1.query("SELECT stats FROM rental_funnel")
+        self.assertEqual(len(rows), 1)
+        funnel = json.loads(rows[0]["stats"])
+        self.assertTrue(funnel["filtering_finished"])
+        self.assertEqual(funnel["sources"]["rm"], {
+            "fetched": 4, "matched": 0, "hidden": 1,
+            "rejected": {"hidden": 1, "keywords": 1, "cost": 1, "duplicate_id": 1}})
+        self.assertEqual(funnel["sources"]["lqr"]["fetched"], 1)
+        self.assertEqual(funnel["sources"]["lqr"]["matched"], 1)
+        self.assertNotIn("lq", funnel["sources"])
+        watch.Watcher(["rm"]).cycle()
+        self.assertEqual(len(d1.query("SELECT stats FROM rental_funnel")), 2)
+
+    def test_funnel_records_failed_sources_without_initializing_the_baseline(self):
+        self.fetch.side_effect = RuntimeError("portal unavailable")
+        with self.assertRaisesRegex(RuntimeError, "Every source failed"):
+            self.watcher.cycle()
+        funnel = json.loads(d1.query("SELECT stats FROM rental_funnel")[0]["stats"])
+        self.assertEqual(funnel["source_failures"], ["rm"])
+        self.assertEqual(funnel["sources"]["rm"]["fetched"], 0)
+        self.assertFalse(funnel["filtering_finished"])
+        self.assertIsNone(watch._meta("watch_initialized"))
+
+    def test_failed_initial_advert_is_silent_without_blocking_the_head_baseline(self):
+        with patch.object(main, "passes_area", side_effect=RuntimeError("unavailable")):
+            result = self.watcher.cycle()
+        self.assertEqual(result["degraded"], 1)
+        self.assertEqual(watch._meta("watch_initialized"), "1")
+        self.assertEqual(main.load_seen(), {})
+        self.send.assert_not_called()
+        self.text.assert_called_once()
+        funnel = json.loads(d1.query("SELECT stats FROM rental_funnel")[0]["stats"])
+        self.assertEqual(funnel["sources"]["rm"]["rejected"], {"enrichment": 1})
+        self.watcher.cycle()
+        self.text.assert_called_once()
+
+    def test_empty_successful_baseline_is_not_repeated(self):
+        self.fetch.return_value = []
+        self.watcher.cycle()
+        self.watcher.cycle()
+        self.text.assert_called_once()
+        self.assertEqual(main.load_seen(), {})
+
+    def test_dry_run_does_not_seed_or_send_and_does_not_touch_webhook(self):
+        self.watcher.cycle(dry_run=True)
+        self.send.assert_not_called()
+        self.text.assert_not_called()
+        self.assertIsNone(watch._meta("watch_initialized"))
+        self.assertFalse((self.state / "seen.json").exists())
+        self.assertEqual(d1.query("SELECT stats FROM rental_funnel"), [])
+
+    def test_cloud_rental_scan_does_not_write_local_funnel(self):
+        with patch.dict(os.environ, {"STORAGE": ""}), patch.object(d1, "configured", return_value=False), \
+                patch.object(d1, "query") as query, patch.object(main.mapgen, "write"), \
+                patch.object(main.prefs, "save"):
+            main._run(["rm"], False, False, rentals=True, watch=True, baseline=True,
+                      prefetched=([home()], []))
+        query.assert_not_called()
+
+    def test_funnel_retains_partial_counts_when_filtering_is_interrupted(self):
+        self.fetch.return_value = [home(), home(2)]
+        # the first home passes both the cheap and the details gate, the second is interrupted
+        with patch.object(main, "passes_basic", side_effect=[None, None, InterruptedError("stopping")]):
+            with self.assertRaises(InterruptedError):
+                self.watcher.cycle()
+        funnel = json.loads(d1.query("SELECT stats FROM rental_funnel")[0]["stats"])
+        self.assertFalse(funnel["filtering_finished"])
+        self.assertEqual(funnel["sources"]["rm"]["matched"], 1)
+        self.assertEqual(funnel["sources"]["rm"]["fetched"], 2)
+        self.assertFalse((self.state / "seen.json").exists())
+
+    def test_saved_price_increase_does_not_alert_but_drop_does(self):
+        self.watcher.cycle()
+        d1.query("INSERT INTO saved (key, info) VALUES (?, ?)", "rm:1",
+                 json.dumps({"cost": 1500, "missing": 0}))
+        self.fetch.return_value = [home(cost=1550)]
+        self.watcher.cycle()
+        self.send.assert_not_called()
+        self.fetch.return_value = [home(cost=1450)]
+        self.watcher.cycle()
+        self.assertEqual(self.send.call_args.args[1], "drop")
+
+    def test_capped_scan_does_not_remove_saved_home(self):
+        self.watcher.cycle()
+        d1.query("INSERT INTO saved (key, info) VALUES (?, ?)", "rm:missing",
+                 json.dumps({"cost": 1300, "missing": 1}))
+        self.watcher.cycle()
+        self.watcher.cycle()
+        self.assertTrue(d1.query("SELECT key FROM saved WHERE key = ?", "rm:missing"))
+        self.text.assert_called_once()
+
+    def test_unsent_matches_remain_pending_after_alert_cap(self):
+        self.watcher.cycle()
+        self.fetch.return_value = [home(), home(2), home(3)]
+        with patch.object(config, "MAX_ALERTS_PER_RUN", 1):
+            self.watcher.cycle()
+            self.watcher.cycle()
+        self.assertEqual([call.args[0].key for call in self.send.call_args_list], ["rm:2", "rm:3"])
+
+    def test_each_delivered_alert_is_checkpointed_before_next_send(self):
+        self.watcher.cycle()
+        self.fetch.return_value = [home(), home(2), home(3)]
+        self.send.side_effect = [None, RuntimeError("delivery failed")]
+        with self.assertRaisesRegex(RuntimeError, "delivery failed"):
+            self.watcher.cycle()
+        self.assertIn("rm:2", main.load_seen())
+        self.assertNotIn("rm:3", main.load_seen())
+        self.send.reset_mock(side_effect=True)
+        self.watcher.cycle()
+        self.assertEqual([call.args[0].key for call in self.send.call_args_list], ["rm:3"])
+
+    def test_one_failed_card_does_not_starve_later_healthy_cards(self):
+        self.watcher.cycle()
+        self.fetch.return_value = [home(), home(2), home(3), home(4)]
+        def fail_one(listing, reason):
+            if listing.key == "rm:2":
+                raise RuntimeError("Telegram sendPhoto failed (400): Bad Request: invalid photo")
+        self.send.side_effect = fail_one
+        with self.assertRaises(RuntimeError):
+            self.watcher.cycle()
+        self.assertEqual([c.args[0].key for c in self.send.call_args_list], ["rm:2", "rm:3", "rm:4"])
+        self.assertEqual(set(main.load_seen()), {"rm:1", "rm:3", "rm:4"})
+        self.send.reset_mock(side_effect=True)
+        self.watcher.cycle()
+        self.assertEqual([c.args[0].key for c in self.send.call_args_list], ["rm:2"])
+        self.assertEqual(set(main.load_seen()), {"rm:1", "rm:2", "rm:3", "rm:4"})
+
+    def test_total_delivery_outage_keeps_all_new_adverts_retryable(self):
+        self.watcher.cycle()
+        self.fetch.return_value = [home(), home(2), home(3)]
+        self.send.side_effect = RuntimeError("Telegram sendMessage request failed (Timeout)")
+        with self.assertRaises(RuntimeError):
+            self.watcher.cycle()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(set(main.load_seen()), {"rm:1"})
+        self.send.reset_mock(side_effect=True)
+        self.watcher.cycle()
+        self.assertEqual([c.args[0].key for c in self.send.call_args_list], ["rm:2", "rm:3"])
+
+    def test_failed_card_attempts_still_respect_the_existing_cycle_cap(self):
+        self.watcher.cycle()
+        self.fetch.return_value = [home(), home(2), home(3)]
+        self.send.side_effect = RuntimeError("card unavailable")
+        with patch.object(config, "MAX_ALERTS_PER_RUN", 1), self.assertRaises(RuntimeError):
+            self.watcher.cycle()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(set(main.load_seen()), {"rm:1"})
+
+    def test_delivery_diagnostics_never_echo_raw_exception_details(self):
+        secret = "123456:SECRET_NOT_FOR_LOGGING"
+        samples = [
+            (f"Telegram sendPhoto failed (400): can't parse entities {secret}", "sendPhoto HTTP 400 invalid_html"),
+            (f"Telegram sendMessage failed (429): Too Many Requests {secret}", "sendMessage HTTP 429 rate_limited"),
+            (f"Telegram sendPhoto request failed (Timeout) https://api.telegram.org/bot{secret}/sendPhoto",
+             "Telegram transport failure"),
+            (secret, "listing sender RuntimeError"),
+        ]
+        for raw, expected in samples:
+            with self.subTest(expected=expected):
+                label = telegram.delivery_failure_label(RuntimeError(raw))
+                self.assertEqual(label, expected)
+                self.assertNotIn(secret, label)
+                self.assertNotIn("api.telegram.org", label)
+
+    def test_run_requests_are_coalesced_and_invalid_commands_rejected(self):
+        self.assertTrue(self.watcher.request_run("rentals"))
+        self.assertFalse(self.watcher.request_run("report"))
+        self.assertEqual(self.watcher.pending.get_nowait(), ("rentals", None))
+        self.watcher.running = True
+        self.assertFalse(self.watcher.request_run("rentals"))
+        with self.assertRaises(ValueError):
+            self.watcher.request_run("shell")
+
+    def test_warning_sent_once_across_restarts_at_failure_threshold(self):
+        with patch.object(config, "WATCH_FAILURE_LIMIT", 2):
+            self.watcher._failed()
+            self.text.assert_not_called()
+            self.watcher._failed()
+            watch.Watcher(["rm"])._failed()
+        self.text.assert_called_once()
+        self.assertEqual(watch._meta("watch_failures"), "3")
+
+    def test_process_lock_rejects_second_runner(self):
+        with main.run_lock():
+            with self.assertRaisesRegex(RuntimeError, "already running"):
+                main.run(["rm"], True, False, watch=True)
+
+    def test_stop_before_cycle_has_no_side_effects(self):
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            self.watcher.cycle(stop_event=stop)
+        self.fetch.assert_not_called()
+        self.text.assert_not_called()
+
+    def test_atomic_seen_failure_preserves_previous_state(self):
+        main.save_seen({"old": {"cost": 1500}})
+        with patch.object(main.os, "replace", side_effect=OSError("disk unavailable")):
+            with self.assertRaises(OSError):
+                main.save_seen({"new": {}})
+        self.assertEqual(main.load_seen(), {"old": {"cost": 1500}})
+        self.assertEqual([p.name for p in self.state.iterdir()], ["seen.json"])
+
+    def test_corrupt_local_seen_is_not_silently_discarded(self):
+        (self.state / "seen.json").write_text("{broken")
+        with self.assertRaises(json.JSONDecodeError):
+            main.load_seen()
+
+    def test_local_report_omits_stale_cloud_map_link(self):
+        with patch.object(config, "MAP_URL", ""):
+            messages = telegram.report_messages([home()], [], [], "Rentals", lambda _: "")
+        self.assertNotIn("Browse photos", messages[0][0])
+
+    def test_sender_errors_do_not_expose_bot_token(self):
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "private-token", "TELEGRAM_CHAT_ID": "1"}), \
+                patch.object(telegram.net.session, "post",
+                             side_effect=ConnectionError("https://api.telegram.org/botprivate-token/sendMessage")):
+            with self.assertRaises(RuntimeError) as error:
+                telegram._call("sendMessage", text="test")
+        self.assertNotIn("private-token", str(error.exception))
+        self.assertIn("ConnectionError", str(error.exception))
+
+    def test_rentals_cli_honors_explicit_sources(self):
+        with patch("sys.argv", ["pisobot", "--rentals", "--sources", "rm,otmr", "--dry-run"]), \
+                patch.object(main, "run") as run:
+            main.main()
+        self.assertEqual(run.call_args.args[0], ["rm", "otmr"])
+        self.assertTrue(run.call_args.args[1])
+
+    def test_local_rentals_cli_uses_configured_watch_sources(self):
+        with patch.object(config, "WATCH_SOURCES", "rm,otmr,orent"), \
+                patch("sys.argv", ["pisobot", "--rentals", "--dry-run"]), \
+                patch.object(main, "run") as run:
+            main.main()
+        self.assertEqual(run.call_args.args[0], ["rm", "otmr", "orent"])
+
+    def test_rentals_cli_rejects_non_rental_sources(self):
+        with patch("sys.argv", ["pisobot", "--rentals", "--sources", "stb"]), \
+                self.assertRaises(SystemExit) as error:
+            main.main()
+        self.assertEqual(error.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import config
+from . import config, rental_text
 
 LONDON_AREAS = {
     "E1": "Whitechapel / Stepney", "E2": "Bethnal Green", "E3": "Bow", "E4": "Chingford",
@@ -47,6 +47,22 @@ LONDON_AREAS = {
 }
 
 
+def in_districts(outcode, districts):
+    """Is this outcode one of the listed postcode districts? An exact match, or - for a sub-district
+    that is not itself in the district table (W1K) - its parent district (W1)."""
+    if not outcode or not districts:
+        return False
+    if outcode in districts:
+        return True
+    return outcode not in LONDON_AREAS and outcode[:-1] in districts and outcode[-1].isalpha()
+
+
+def normalise_district(value):
+    """'n7' / 'SE 15' -> 'N7' / 'SE15' if it is a district in LONDON_AREAS, else None."""
+    code = re.sub(r"\s+", "", str(value)).upper()
+    return code if code in LONDON_AREAS else None
+
+
 @dataclass
 class Listing:
     source: str
@@ -62,6 +78,28 @@ class Listing:
     rent: Optional[float] = None      # monthly rent (on the unowned share, or LLR rent)
     service_charge: Optional[float] = None
     bills: Optional[float] = None     # private rent: council tax + utilities (0 when included)
+    council_tax_band: Optional[str] = None       # private rent: band from the advert, A-H
+    council_tax_included: Optional[bool] = None  # private rent: the portal says rent covers council tax
+    council_tax_monthly: Optional[float] = None  # private rent: part of bills (derived per person)
+    utilities_monthly: Optional[float] = None    # private rent: other part of bills
+    council_tax_label: str = ""                  # e.g. "council tax B", "council tax ~C, London average"
+    studio: bool = False                         # private rent: the advert is a studio (portal type or explicit text)
+    furnishing: Optional[str] = None             # private rent: furnished, unfurnished, part, flexible (as stated)
+    # Optional language-model reading of the advert (extract.py); empty when the layer is off
+    check_notes: list = field(default_factory=list)   # "check advert" reasons the model raised
+    ai_summary: Optional[str] = None                  # its one-line summary
+    ai_facts: dict = field(default_factory=dict)      # furnished, lift, heating, pets, ... or "unknown"
+    # Facts the portals already publish (private rent)
+    first_listed: Optional[str] = None           # ISO date the portal first showed the advert
+    first_listed_at: Optional[str] = None        # full ISO timestamp of that, when the portal gives one
+    update_reason: Optional[str] = None          # "added", "reduced" or "added_or_reduced"
+    update_date: Optional[str] = None            # ISO date of that update
+    update_text: Optional[str] = None            # portal's own phrase when it gives no exact date
+    update_text_on: Optional[str] = None         # ISO date that phrase was read (it ages)
+    bathrooms: Optional[int] = None
+    agent: Optional[str] = None                  # letting agent / branch name
+    agent_phone: Optional[str] = None            # agent's number, when the details page publishes one
+    advert_deposit: Optional[float] = None       # deposit stated on the search card
     available: Optional[str] = None   # private rent: ISO move-in date, when published
     min_deposit: Optional[float] = None
     lat: Optional[float] = None
@@ -96,6 +134,7 @@ class Listing:
     red_flags: list = field(default_factory=list)
     vibes: list = field(default_factory=list)
     livability_tags: list = field(default_factory=list)
+    urgency: Optional[str] = None     # "top" for a top-tier new match (renter.tier), else None
 
     @property
     def key(self):
@@ -171,6 +210,11 @@ class Listing:
         for lt in self.livability_tags:
             if lt not in tags:
                 tags.append(lt)
+        if self.tenure == "rent":
+            tags.extend(f"⚠️ Check advert: {word}" for word in self._rental_keywords()[1])
+            if config.FURNISHED != "any" and not (self.furnishing or rental_text.furnishing(self.description)):
+                tags.append("ℹ️ Furnishing not stated")
+            tags.extend(f"⚠️ Check advert: {note}" for note in self.check_notes)
         return tags
 
     @property
@@ -193,8 +237,16 @@ class Listing:
         return LONDON_AREAS.get(self.outcode) or LONDON_AREAS.get(re.sub(r"[A-Z]$", "", self.outcode), "")
 
     def excluded_by_keywords(self):
+        if self.tenure == "rent":
+            return bool(self._rental_keywords()[0])
         text = f"{self.address} {self.scheme} {self.description}".lower()
         return any(k in text for k in config.EXCLUDE_KEYWORDS)
+
+    def _rental_keywords(self):
+        decisions = [rental_text.classify(value, rental_text.exclude_keywords())
+                     for value in (self.address, self.scheme, self.description)]
+        return tuple(list(dict.fromkeys(word for decision in decisions for word in decision[i]))
+                     for i in (0, 1))
 
     def to_dict(self):
         """Plain data for the map page."""
