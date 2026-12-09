@@ -131,8 +131,11 @@ grep -qw memory /sys/fs/cgroup/cgroup.controllers
 ```
 
 Require `BOOTSTRAPPED`, the Pillow check, `PROVISION OK`, NTP `yes`, and the
-watcher, backup and auto-deploy timers inactive/disabled. The SHA must be an
-ancestor of `main` (bootstrap refuses otherwise). The OpenRent memory limits
+watcher, backup and auto-deploy timers inactive/disabled. `RELEASE` must be
+an ancestor of `main` (bootstrap refuses otherwise); the import later checks
+that `RELEASE` descends from the snapshot's source `SHA`. The archive's age
+encryption does not authenticate its sender: transfer it only over the pinned
+SSH paths below and compare its `.sha256` on both Pis before importing. The OpenRent memory limits
 and the deployer sandbox's `MemoryMax` are not enforced unless the last check
 passes (raspicinco currently boots with `cgroup_disable=memory`). On Raspberry Pi OS, if the boot
 command line has `cgroup_disable=memory`, remove that argument and add
