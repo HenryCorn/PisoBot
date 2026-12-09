@@ -250,10 +250,11 @@ def notify_unseen(keys=None, deadline=None, clock=time.monotonic, stop_event=Non
         except InterruptedError:
             raise
         except Exception as ex:
+            who = person.label or person.chat_id or "owner"
             summary = net.sanitize_error(ex)
-            log.error("Unseen notification failed for %s (%s); retained for retry", person.label, summary)
+            log.error("Unseen notification failed for %s (%s); retained for retry", who, summary)
             errors.append(ex)
-            stages.append(f"unseen_notices[{person.label}]: {summary}")
+            stages.append(f"unseen_notices[{who}]: {summary}")
     return {"complete": not errors, "errors": errors, "stages": stages}
 
 
@@ -383,10 +384,11 @@ def step(sources, people, stop_event=None, verbose=False, clock=time.monotonic, 
         except InterruptedError:
             raise
         except Exception as ex:
+            who = person.label or person.chat_id or "owner"
             summary = net.sanitize_error(ex)
-            log.error("Deep sweep judging failed for %s (%s)", person.label, summary)
+            log.error("Deep sweep judging failed for %s (%s)", who, summary)
             errors.append(ex)
-            stages.append(f"sweep_judge[{person.label}]: {summary}")
+            stages.append(f"sweep_judge[{who}]: {summary}")
     # Retry durable events even when no new sweep finished; never let a backlog hold the poll.
     notices = notify_unseen(deadline=deadline, clock=clock, stop_event=stop_event)
     errors.extend((notices or {}).get("errors", []))

@@ -515,6 +515,145 @@ class WatchTests(unittest.TestCase):
             for secret in (bot_secret, tfl_secret, "8f4e2b91-secret-webhook-slug", decodo_secret, ant_secret):
                 self.assertNotIn(secret, joined)
 
+    def test_fetch_sources_and_map_failure_stderr_never_emit_raw_tracebacks_or_secrets(self):
+        err_buf = io.StringIO()
+        with patch.object(
+            main.SOURCES["orent"], "fetch",
+            side_effect=RuntimeError(
+                "Authorization: Bearer RAW_TRACE_SECRET "
+                "headers={'Cookie': 'sid=TRACE_COOKIE_SECRET'} "
+                "https://api.tfl.gov.uk/Journey?app_key=TRACE_QUERY_SECRET"
+            ),
+        ), patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", err_buf):
+            details = {}
+            got, failures = main.fetch_sources(["orent"], failure_details=details)
+
+        self.assertEqual((got, failures), ([], ["orent"]))
+        stderr_text = err_buf.getvalue()
+        self.assertIn("[orent] FAILED (RuntimeError:", stderr_text)
+        self.assertNotIn("Traceback", stderr_text)
+        for secret in ("RAW_TRACE_SECRET", "TRACE_COOKIE_SECRET", "TRACE_QUERY_SECRET"):
+            self.assertNotIn(secret, stderr_text)
+            self.assertNotIn(secret, details["orent"])
+
+        map_err = io.StringIO()
+        with patch.dict(os.environ, {"STORAGE": "cloud", "TELEGRAM_CHAT_ID": "100"}), \
+                patch.object(main.d1, "configured", return_value=False), \
+                patch.object(main, "load_seen", return_value={}), \
+                patch.object(main, "save_seen"), \
+                patch.object(main.SOURCES["rm"], "fetch", return_value=[home(1)]), \
+                patch.object(main.mapgen, "write", side_effect=RuntimeError(
+                    "Authorization: Bearer MAP_TRACE_SECRET https://hc-ping.com/MAP_WEBHOOK_SLUG"
+                )), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", map_err):
+            main._run(["rm"], dry_run=True, verbose=False, rentals=True)
+
+        map_stderr = map_err.getvalue()
+        self.assertIn("map page failed (RuntimeError:", map_stderr)
+        self.assertNotIn("Traceback", map_stderr)
+        self.assertNotIn("MAP_TRACE_SECRET", map_stderr)
+        self.assertNotIn("MAP_WEBHOOK_SLUG", map_stderr)
+
+    def test_sanitize_error_redacts_quoted_and_unquoted_header_mappings_and_cookies(self):
+        cases = [
+            (
+                RuntimeError("headers={'Authorization': 'Basic BASIC_SECRET', 'Cookie': 'sid=HEADER_COOKIE_SECRET'}"),
+                ("BASIC_SECRET", "HEADER_COOKIE_SECRET"),
+            ),
+            (
+                RuntimeError(
+                    'headers={"Proxy-Authorization": "Basic PROXY_SECRET", '
+                    '"Set-Cookie": "aws-waf-token=WAF_COOKIE_SECRET; Path=/", '
+                    '"X-API-Key": "HEADER_API_KEY_SECRET", '
+                    '"cf-access-client-secret": "CF_HEADER_SECRET", '
+                    '"x-amz-security-token": "AMZ_SESSION_SECRET"}'
+                ),
+                ("PROXY_SECRET", "WAF_COOKIE_SECRET", "HEADER_API_KEY_SECRET",
+                 "CF_HEADER_SECRET", "AMZ_SESSION_SECRET"),
+            ),
+            (
+                RuntimeError("headers={'Authorization': b'Bearer BYTE_TOKEN_SECRET', "
+                             "'Set-Cookie': ['sid=LIST_COOKIE_1', 'csrf=LIST_COOKIE_2']}"),
+                ("BYTE_TOKEN_SECRET", "LIST_COOKIE_1", "LIST_COOKIE_2"),
+            ),
+            (
+                RuntimeError("raw_headers=[('Authorization', 'Basic TUPLE_BASIC_SECRET'), "
+                             "('Cookie', 'sid=TUPLE_COOKIE_SECRET')]"),
+                ("TUPLE_BASIC_SECRET", "TUPLE_COOKIE_SECRET"),
+            ),
+            (
+                RuntimeError("Authorization: Basic UNQUOTED_BASIC_SECRET | "
+                             "Cookie: sid=UNQUOTED_COOKIE_1; aws-waf-token=UNQUOTED_COOKIE_2"),
+                ("UNQUOTED_BASIC_SECRET", "UNQUOTED_COOKIE_1", "UNQUOTED_COOKIE_2"),
+            ),
+            (
+                RuntimeError("https://user:USERINFO_PASS_SECRET@www.openrent.co.uk/properties-to-rent/oxford-circus"),
+                ("USERINFO_PASS_SECRET",),
+            ),
+        ]
+        for err, secrets in cases:
+            cleaned = net.sanitize_error(err)
+            for secret in secrets:
+                self.assertNotIn(secret, cleaned, f"{secret!r} leaked in {cleaned!r}")
+
+    def test_sanitize_error_is_total_on_malformed_ipv6_invalid_port_and_broken_str(self):
+        class BrokenError(Exception):
+            def __str__(self):
+                raise ValueError("broken __str__")
+
+        malformed_cases = [
+            (RuntimeError("bad url https://[::1"), ()),
+            (RuntimeError("fetch (https://[::1/secret?token=IPV6_SECRET)"), ("IPV6_SECRET",)),
+            (RuntimeError("bad ipv6 port https://[::1]:badport/secret?k=IPV6_PORT_SECRET"), ("IPV6_PORT_SECRET",)),
+            (RuntimeError("bad port https://www.openrent.co.uk:badport/path?key=BADPORT_SECRET"), ("BADPORT_SECRET",)),
+            (RuntimeError("port out of range https://example.com:99999/SECRET_WEBHOOK_PATH"), ("SECRET_WEBHOOK_PATH",)),
+        ]
+        for err, secrets in malformed_cases:
+            cleaned = net.sanitize_error(err)
+            self.assertIn("<redacted-url>", cleaned)
+            for secret in secrets:
+                self.assertNotIn(secret, cleaned)
+
+        valid_ipv6 = net.sanitize_error(RuntimeError("local https://[::1]:8443/SECRET_LOCAL_PATH?k=IPV6_QUERY_SECRET"))
+        self.assertIn("https://[::1]/<redacted>", valid_ipv6)
+        self.assertNotIn("SECRET_LOCAL_PATH", valid_ipv6)
+        self.assertNotIn("IPV6_QUERY_SECRET", valid_ipv6)
+
+        self.assertEqual(net.sanitize_error(BrokenError()), "BrokenError")
+
+        with patch.object(main.SOURCES["orent"], "fetch", side_effect=RuntimeError("bad url https://[::1")), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            details = {}
+            got, failures = main.fetch_sources(["orent"], failure_details=details)
+        self.assertEqual((got, failures), ([], ["orent"]))
+        self.assertIn("<redacted-url>", details["orent"])
+
+    def test_concurrent_source_and_enrichment_failures_both_appear_in_stage_attribution(self):
+        watcher = watch.Watcher(["rm", "orent"])
+        with patch.object(main.SOURCES["orent"], "fetch", return_value=[]):
+            watcher.cycle()
+
+        def fail_area_on_home2(listing, *args, **kwargs):
+            if listing.id == "2":
+                raise HTTPError("503 Server Error for https://api.tfl.gov.uk/Journey?app_key=TFL_CONCURRENT_SECRET")
+            return None
+
+        with patch.object(main.SOURCES["rm"], "fetch", return_value=[home(1), home(2)]), \
+                patch.object(main.SOURCES["orent"], "fetch",
+                             side_effect=net.FetchBlocked("OpenRent 503 block")), \
+                patch.object(main, "passes_area", side_effect=fail_area_on_home2):
+            with self.assertRaises(RuntimeError) as ctx:
+                watcher.cycle()
+
+        msg = str(ctx.exception)
+        stages = getattr(ctx.exception, "pisobot_cycle_stages", [])
+        self.assertIn("fetch_sources[orent]: FetchBlocked: OpenRent 503 block", msg)
+        self.assertIn("enrichment[owner]: 1 failed", msg)
+        self.assertNotIn("TFL_CONCURRENT_SECRET", msg)
+        self.assertTrue(any(s.startswith("fetch_sources[orent]:") for s in stages))
+        self.assertIn("enrichment[owner]: 1 failed", stages)
+
 
 if __name__ == "__main__":
     unittest.main()

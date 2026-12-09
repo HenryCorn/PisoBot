@@ -238,6 +238,30 @@ _TELEGRAM_CATEGORIES = (
     ("unauthorized", "unauthorized"),
     ("forbidden", "forbidden"),
 )
+_SENSITIVE_KEY_PART = (
+    r"(?:auth(?:orization)?|cookie|token|api[-_]?key|secret|password|passwd|pwd|"
+    r"credential|session|private[-_]?key|access[-_]?key|client[-_]?key|security[-_]?token)"
+)
+_QUOTED_VALUE_RE = r"""(?:b?(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"))"""
+_QUOTED_SENSITIVE_PAIR_RE = re.compile(
+    rf"""(?i)(?P<q>['"])(?P<k>[^'"]*?{_SENSITIVE_KEY_PART}[^'"]*?)(?P=q)\s*:\s*"""
+    rf"""(?:{_QUOTED_VALUE_RE}|\[[^\]]*\]|\([^)]*\)|[^\s,}}\])]+)"""
+)
+_TUPLE_SENSITIVE_PAIR_RE = re.compile(
+    rf"""(?i)(?P<open>[(\[])\s*(?P<q>['"])(?P<k>[^'"]*?{_SENSITIVE_KEY_PART}[^'"]*?)(?P=q)\s*,\s*"""
+    rf"""(?:{_QUOTED_VALUE_RE}|[^\s,\])]+)"""
+)
+_AUTH_HEADER_RE = re.compile(
+    rf"""(?i)\b((?:proxy[-_])?authorization)\s*[=:]\s*"""
+    rf"""(?:{_QUOTED_VALUE_RE}|(?:basic|bearer|digest|token|aws4-hmac-sha256|negotiate)\s+[^\s,;)'"}}\]]+|[^\s,;)'"}}\]]+)"""
+)
+_COOKIE_HEADER_RE = re.compile(
+    rf"""(?i)\b((?:set[-_])?cookie)\s*[=:]\s*(?:{_QUOTED_VALUE_RE}|[^\r\n'"}}\])]+)"""
+)
+_UNQUOTED_SENSITIVE_KV_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.-]*?{_SENSITIVE_KEY_PART}[A-Za-z0-9_.-]*)\s*[=:]\s*"""
+    rf"""(?:{_QUOTED_VALUE_RE}|[^\s,;)'"}}\]]+)"""
+)
 
 
 def _public_url_host(host):
@@ -245,51 +269,74 @@ def _public_url_host(host):
 
 
 def sanitize_error(error):
-    """Secret-safe 'ExcType: detail' summary; never echoes tokens, secret URLs or raw Telegram text."""
+    """Secret-safe 'ExcType: detail' summary; never echoes tokens, headers, secret URLs or raw Telegram text."""
     name = type(error).__name__
-    text = str(error or "").strip()
+    try:
+        text = str(error or "").strip()
+    except Exception:
+        return name
     if not text:
         return name
-    tg_api = re.match(r"Telegram (\w+) failed \((\d{3})\):", text)
-    if tg_api:
-        desc = text[tg_api.end():].lower()
-        kind = next((label for phrase, label in _TELEGRAM_CATEGORIES if phrase in desc), "api_rejected")
-        return f"{name}: Telegram {tg_api[1]} HTTP {tg_api[2]} {kind}"
-    tg_req = re.match(r"Telegram (\w+) request failed(?:\s*\((\w+)\))?", text)
-    if tg_req:
-        suffix = f" ({tg_req[2]})" if tg_req[2] else ""
-        return f"{name}: Telegram {tg_req[1]} transport failure{suffix}"
+    try:
+        tg_api = re.match(r"Telegram (\w+) failed \((\d{3})\):", text)
+        if tg_api:
+            desc = text[tg_api.end():].lower()
+            kind = next((label for phrase, label in _TELEGRAM_CATEGORIES if phrase in desc), "api_rejected")
+            return f"{name}: Telegram {tg_api[1]} HTTP {tg_api[2]} {kind}"
+        tg_req = re.match(r"Telegram (\w+) request failed(?:\s*\((\w+)\))?", text)
+        if tg_req:
+            suffix = f" ({tg_req[2]})" if tg_req[2] else ""
+            return f"{name}: Telegram {tg_req[1]} transport failure{suffix}"
 
-    for env_name in _SECRET_ENV_VARS:
-        secret = (os.environ.get(env_name) or "").strip()
-        if secret:
-            text = text.replace(secret, "<redacted>")
+        for env_name in _SECRET_ENV_VARS:
+            secret = (os.environ.get(env_name) or "").strip()
+            if secret:
+                text = text.replace(secret, "<redacted>")
+        if len(text) > 8192:
+            text = text[:8192]
 
-    def _clean_url(match):
-        raw = match.group(0)
-        trail = ""
-        while raw and raw[-1] in ".,;:)]}'\"":
-            trail = raw[-1] + trail
-            raw = raw[:-1]
-        parts = urlsplit(raw)
-        host = (parts.hostname or "").lower()
-        if not host:
-            return "<redacted-url>" + trail
-        if not _public_url_host(host):
-            return f"{parts.scheme}://{host}/<redacted>" + trail
-        path = re.sub(r"/bot[^/?#]+", "/bot<redacted>", parts.path or "")
-        return f"{parts.scheme}://{host}{path}" + trail
+        def _clean_url(match):
+            raw = match.group(0)
+            trail = ""
+            while raw and raw[-1] in ".,;:)]}":
+                if raw[-1] == "]" and "[" in raw:
+                    break
+                trail = raw[-1] + trail
+                raw = raw[:-1]
+            try:
+                parts = urlsplit(raw)
+                _ = parts.port
+                host = (parts.hostname or "").lower()
+            except ValueError:
+                return "<redacted-url>" + trail
+            if not host:
+                return "<redacted-url>" + trail
+            host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            if not _public_url_host(host):
+                return f"{parts.scheme}://{host_fmt}/<redacted>" + trail
+            path = re.sub(r"/bot[^/?#]+", "/bot<redacted>", parts.path or "")
+            return f"{parts.scheme}://{host_fmt}{path}" + trail
 
-    text = re.sub(r"https?://[^\s<>]+", _clean_url, text)
-    text = re.sub(r"/bot[^/\s)'\"?]+", "/bot<redacted>", text)
-    text = re.sub(r"\?[A-Za-z0-9_%.-]+=[^\s)'\"]*", "", text)
-    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer <redacted>", text)
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
-    text = re.sub(r"\bbot\d+:[A-Za-z0-9_-]+\b", "<redacted>", text)
-    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
-    text = re.sub(r"(?i)\b(token|api[_-]?key|secret|password|authorization)\s*[=:]\s*\S+",
-                  r"\1=<redacted>", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > 240:
-        text = text[:237] + "..."
-    return f"{name}: {text}" if text else name
+        text = re.sub(r"https?://[^\s<>'\"]+", _clean_url, text)
+        text = _QUOTED_SENSITIVE_PAIR_RE.sub(lambda m: f"{m['q']}{m['k']}{m['q']}: '<redacted>'", text)
+        text = _TUPLE_SENSITIVE_PAIR_RE.sub(lambda m: f"{m['open']}{m['q']}{m['k']}{m['q']}, '<redacted>'", text)
+        text = _AUTH_HEADER_RE.sub(r"\1=<redacted>", text)
+        text = _COOKIE_HEADER_RE.sub(r"\1=<redacted>", text)
+        text = re.sub(r"/bot[^/\s)'\"?]+", "/bot<redacted>", text)
+        text = re.sub(r"\?[A-Za-z0-9_%.-]+=[^\s)'\"]*", "", text)
+        text = re.sub(r"(?i)\bbearer\s+[^\s,;)'\"}\]]+", "Bearer <redacted>", text)
+        text = re.sub(
+            r"(?i)\bbasic\s+(?=[A-Za-z0-9._~+/=-]*[0-9+/=_-]|[A-Z0-9_]{6,})[A-Za-z0-9._~+/=-]{6,}",
+            "Basic <redacted>",
+            text,
+        )
+        text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+        text = re.sub(r"\bbot\d+:[A-Za-z0-9_-]+\b", "<redacted>", text)
+        text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+        text = _UNQUOTED_SENSITIVE_KV_RE.sub(r"\1=<redacted>", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > 240:
+            text = text[:237] + "..."
+        return f"{name}: {text}" if text else name
+    except Exception:
+        return name

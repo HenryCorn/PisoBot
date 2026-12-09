@@ -10,7 +10,6 @@ import os
 import sys
 import tempfile
 import time
-import traceback
 from types import SimpleNamespace
 from contextlib import contextmanager
 from zoneinfo import ZoneInfo
@@ -276,7 +275,7 @@ def _ensure_photos(l):
             if loaded:
                 l.images = list(dict.fromkeys([*l.images, *loaded]))
         except (RequestException, ValueError) as ex:
-            print(f"Gallery unavailable for {l.key}: {ex}", file=sys.stderr)
+            print(f"Gallery unavailable for {l.key}: {net.sanitize_error(ex)}", file=sys.stderr)
 
 
 def send_report(top, saved, rest, title, flags_of, preview_dir=None, map_url=None):
@@ -332,7 +331,7 @@ def fetch_sources(selected, stop_event=None, failure_details=None):
             failures.append(name)
             if isinstance(failure_details, dict):
                 failure_details[name] = summary
-            print(f"[{name}] FAILED ({summary})\n{traceback.format_exc()}", file=sys.stderr)
+            print(f"[{name}] FAILED ({summary})", file=sys.stderr)
     return listings, failures
 
 
@@ -370,7 +369,7 @@ def archive_adverts(listings, via="head", sweep_id=None):
         try:
             return archive.upsert([l for l in listings if l.tenure == "rent"], via, sweep_id)
         except Exception as ex:
-            print(f"archive upsert failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+            print(f"archive upsert failed: {net.sanitize_error(ex)}", file=sys.stderr)
 
 
 def settings_key(person=None):
@@ -471,7 +470,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
         if not sweep:
             enrich.geocode(listings)
     except Exception as ex:
-        print(f"geocoding failed: {ex}", file=sys.stderr)
+        print(f"geocoding failed: {net.sanitize_error(ex)}", file=sys.stderr)
         funnel["geocoding_error"] = type(ex).__name__
 
     # Distinct rental IDs are not proof of the same flat, even at identical map pins/prices.
@@ -570,7 +569,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                 archive.record_verdicts(person_id, intents, settings, baseline=baseline,
                                         notice_keys=notice_keys, suppressed_keys=suppressed)
             except Exception as ex:
-                print(f"archive verdicts failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+                print(f"archive verdicts failed: {net.sanitize_error(ex)}", file=sys.stderr)
                 if rentals:
                     raise  # do not deliver local rentals without durable retry state
     print(f"rejected: {rejected}")
@@ -667,8 +666,8 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     if os.environ.get("STORAGE") != "local":
         try:
             mapgen.write(matches, top, saved_keys, new_keys, rentals=rentals)
-        except Exception:
-            print(f"map page failed\n{traceback.format_exc()}", file=sys.stderr)
+        except Exception as ex:
+            print(f"map page failed ({net.sanitize_error(ex)})", file=sys.stderr)
 
     # Silence is per-advert provenance, never a global permission to consume a live intent.
     # Baseline failures retain this membership even after the person's source goes live.

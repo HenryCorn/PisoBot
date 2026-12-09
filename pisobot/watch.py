@@ -93,12 +93,14 @@ class Watcher:
                         raise
                     except Exception as ex:
                         stage = "alert_delivery" if hasattr(ex, "pisobot_delivery_result") else "person_cycle"
+                        who = person.label or person.chat_id or "owner"
                         summary = net.sanitize_error(ex)
-                        log.error("Rental cycle failed for %s at %s (%s)", person.label, stage, summary)
-                        add_stage(f"{stage}[{person.label}]: {summary}")
+                        log.error("Rental cycle failed for %s at %s (%s)", who, stage, summary)
+                        add_stage(f"{stage}[{who}]: {summary}")
                         errors.append(ex)
                         totals["complete"] = False
                         continue
+                    who = person.label or person.chat_id or "owner"
                     totals["people"][person.label] = result["matches"]
                     totals["matches"] += result["matches"]
                     totals["degraded"] += result.get("degraded", 0)
@@ -108,8 +110,10 @@ class Watcher:
                             detail = source_errors.get(failed_source)
                             add_stage(f"fetch_sources[{failed_source}]: {detail}" if detail
                                       else f"fetch_sources[{failed_source}]")
-                        if not (result.get("failures") or ()) and result.get("enrich_failures"):
-                            add_stage(f"enrichment[{person.label}]: {result['enrich_failures']} failed")
+                        if result.get("enrich_failures"):
+                            add_stage(f"enrichment[{who}]: {result['enrich_failures']} failed")
+                        elif not (result.get("failures") or ()):
+                            add_stage(f"person_cycle[{who}]")
             if not dry_run and sweep.enabled(self.sources):
                 # After the head poll has alerted: a short, resumable slice of the deep sweep
                 try:
