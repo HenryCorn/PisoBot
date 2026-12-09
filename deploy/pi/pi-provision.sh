@@ -72,7 +72,7 @@ if (( DRY_RUN )); then
     else
         note "Would keep the deployed release $RELEASE (no rebuild)."
     fi
-    note "Would check Pillow JPEG/PNG as pisobot, install the watcher with Pi mount/import guards and the backup timer; leave BOTH disabled."
+    note "Would check Pillow JPEG/PNG as pisobot, install the watcher with Pi mount/import guards and the backup timer; leave all timers and the watcher disabled."
     exit 0
 fi
 guard_maintenance
