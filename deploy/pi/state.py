@@ -39,6 +39,23 @@ def plain_path(path):
     require(not any(p.is_symlink() for p in (path, *path.parents)), "Symlink paths are not accepted")
 
 
+def age_recipient(path):
+    plain_path(path)
+    require(path.is_file() and path.stat().st_size <= 128, "Expected one native public age recipient")
+    recipient = path.read_text().strip()
+    require(re.fullmatch(r"age1[023456789acdefghjklmnpqrstuvwxyz]{58}", recipient),
+            "Expected one native public age recipient")
+    return recipient
+
+
+def secure_dir(path):
+    plain_path(path)
+    for part in (path, *path.parents):
+        info = part.stat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "Directory and its ancestors must be root-owned and not group/world writable")
+
+
 def test_paths(root, paths):
     root = Path(root)
     plain_path(root)
@@ -154,7 +171,7 @@ def stopped_locks(root, create=False):
         yield
 
 
-def snapshot(state, env, dest, revision, host, quiesced, final):
+def snapshot(state, env, dest, revision, host, quiesced, final, destination=""):
     plain_path(state)
     plain_path(env)
     require(state.is_dir(), "State directory is missing")
@@ -217,6 +234,8 @@ def snapshot(state, env, dest, revision, host, quiesced, final):
         "test_only": bool(os.environ.get("PISOBOT_TEST_ROOT")),
         "files": {p.relative_to(dest).as_posix(): digest(p) for p in files(dest)},
     }
+    if destination:
+        manifest["destination_host"] = destination
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Snapshot OK: {count} SQLite databases; quiesced={quiesced}; final={final}", file=sys.stderr)
 
@@ -250,7 +269,7 @@ def unpack(root):
             target.chmod(0o600)
 
 
-def verify(root, mode="", host="", revision=""):
+def verify(root, mode="", host="", revision="", destination=""):
     manifest = json.loads((root / "manifest.json").read_text())
     require(manifest["format"] == 1, "Unsupported snapshot format")
     require(manifest["test_only"] is bool(os.environ.get("PISOBOT_TEST_ROOT")), "Test/production archive mismatch")
@@ -258,11 +277,27 @@ def verify(root, mode="", host="", revision=""):
     require(manifest["files"] == actual, "Snapshot manifest/file checksum mismatch")
     require({p.relative_to(root).as_posix() for p in files(root / "env")} == {"env/pisobot.env"},
             "Expected exactly one environment file")
-    if mode:
+    if destination:
+        source = manifest["source_host"]
+        require(isinstance(source, str) and source.lower() != destination.lower(),
+                "Source and destination hostnames must differ")
+        require(manifest.get("destination_host", destination) == destination,
+                "Archive was addressed to a different destination hostname")
+        if "destination_host" in manifest:
+            require(os.environ.get("PISOBOT_EXPECT_ARCH"), "Set PISOBOT_EXPECT_ARCH for Pi peer transfer")
+    if host:
+        require(manifest["source_host"] == host, "Expected source does not match archive host")
+    if mode in ("final", "recovery", "local-recovery"):
         require(manifest["quiesced"] is True, "Import requires a quiesced snapshot")
-        require(mode == "recovery" or manifest["final"] is True, "Cutover requires a final, stopped-source export")
-        require(manifest["source_host"] == host, "Source-stopped acknowledgement does not match archive host")
+        if mode == "final":
+            require(manifest["final"] is True, "Cutover requires a final, stopped-source export")
+        if mode == "local-recovery":
+            require(manifest["final"] is False and "destination_host" not in manifest,
+                    "Local recovery requires a local backup, not a handoff archive")
         require(manifest["revision"] == revision, "Application commit differs from snapshot; deploy the source commit first")
+    elif mode == "drill":
+        require(manifest["quiesced"] is True, "Peer restore drill requires a quiesced snapshot")
+        require(manifest.get("destination_host") == destination, "Peer restore drill requires an addressed archive")
     count = check_state(root / "state")
     print(f"RESTORE TEST OK: {count} SQLite databases; all file hashes and JSON verified.")
 
@@ -365,6 +400,7 @@ def handoff(state, action):
     require(not marker.is_symlink(), "Handoff marker must not be a symlink")
     if action == "clear":
         marker.unlink(missing_ok=True)
+        sync_path(state, directory=True)
     elif not marker.exists():
         with marker.open("x") as output:
             output.write(f"Final export/handoff started at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}.\n"
@@ -427,6 +463,7 @@ def install_state(root, state, env, replace=False, expect=""):
         require(shutil.disk_usage(root).free > old_size + 16 * 1024**2, "Insufficient space to retain previous state")
         require(shutil.disk_usage(state).free > new_size + 16 * 1024**2, "Insufficient destination space")
         (state / ".import-in-progress").write_text("Import incomplete; do not enable the service.\n")
+        persist_files(state / ".import-in-progress")
         old = root / "previous"
         old.mkdir(mode=0o700)
         for item in state.iterdir():
@@ -448,6 +485,22 @@ def install_state(root, state, env, replace=False, expect=""):
             shutil.copyfileobj(source, dest)
         env_tmp.chmod(0o600)
         os.replace(env_tmp, env)
+
+
+def complete_import(state, env):
+    # The start fence is durable until the installed files and directory entries are durable.
+    directories = set()
+    for directory, _, names in os.walk(state):
+        path = Path(directory)
+        directories.add(path)
+        for name in names:
+            sync_path(path / name)
+    persist_files(env)
+    for directory in sorted(directories, key=lambda p: (-len(p.parts), str(p))):
+        sync_path(directory, directory=True)
+    handoff(state, "clear")
+    (state / ".import-in-progress").unlink()
+    sync_path(state, directory=True)
 
 
 def installed_check(root, state, env):
@@ -535,8 +588,12 @@ def main(args):
         systemd_fence()
     elif command == "private-file":
         private_file(Path(args[0]))
+    elif command == "age-recipient":
+        print(age_recipient(Path(args[0])))
+    elif command == "secure-dir":
+        secure_dir(Path(args[0]))
     elif command == "snapshot":
-        snapshot(*map(Path, args[:3]), *args[3:5], args[5] == "1", args[6] == "1")
+        snapshot(*map(Path, args[:3]), *args[3:5], args[5] == "1", args[6] == "1", *args[7:])
     elif command == "pack":
         pack(Path(args[0]))
     elif command == "unpack":
@@ -545,6 +602,8 @@ def main(args):
         verify(Path(args[0]), *args[1:])
     elif command == "install":
         install_state(*map(Path, args[:3]), replace=args[3:4] == ["1"], expect=(args[4:5] or [""])[0])
+    elif command == "complete-import":
+        complete_import(*map(Path, args))
     elif command == "installed-check":
         installed_check(*map(Path, args))
     elif command == "state-status":

@@ -11,3 +11,4 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/bin/bash /opt/pisobot/migration/nightly-backup.sh
 UMask=0077
 Nice=10
+TimeoutStartSec=45min

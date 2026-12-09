@@ -21,16 +21,20 @@ SCRATCH="${PISOBOT_TMP_DIR:-/run/pisobot-transfer}"
 # Durable (never tmpfs) home for encrypted copies of state that an import replaced.
 # shellcheck disable=SC2034
 PREVIOUS_DIR="${PISOBOT_PREVIOUS_DIR:-/var/backups/pisobot}"
-if [[ -x "$VENV/bin/python" ]]; then
-    PYTHON="${PISOBOT_PYTHON:-$VENV/bin/python}"
-else
-    PYTHON="${PISOBOT_PYTHON:-python3}"
-fi
+PYTHON="${PISOBOT_PYTHON:-python3}"
 WORK=""
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "Missing dependency: $1"; }
 note() { printf '%s\n' "$*"; }
+guard_peer() {
+    [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] ||
+        die "Use a literal short hostname for the peer."
+    if (shopt -s nocasematch; [[ "$1" == "$PISOBOT_EXPECT_HOST" ]]); then
+        die "Source and destination hostnames must differ."
+    fi
+}
+
 guard_host() {
     [[ -n "${PISOBOT_EXPECT_HOST:-}" ]] || die "Set PISOBOT_EXPECT_HOST to the intended literal hostname."
     [[ "$(hostname -s)" == "$PISOBOT_EXPECT_HOST" ]] || die "Wrong hostname; nothing changed."
@@ -47,7 +51,8 @@ guard_host() {
     [[ "$(uname -s)" == Linux ]] || die "Production commands require Linux."
     [[ $EUID -eq 0 ]] || die "Run as root using sudo."
     if [[ "$ROLE" == pi ]]; then
-        [[ "$(uname -m)" == aarch64 ]] || die "Pi requires 64-bit aarch64, not 32-bit ARM."
+        [[ "${PISOBOT_EXPECT_ARCH:-aarch64}" == aarch64 &&
+           "$(uname -m)" == aarch64 ]] || die "Pi requires 64-bit aarch64."
         [[ -r /proc/device-tree/model ]] || die "Not a Raspberry Pi."
         grep -Eq 'Raspberry Pi (4|5) Model' /proc/device-tree/model || die "Requires a Raspberry Pi 4 or 5."
     else
@@ -80,6 +85,8 @@ guard_stopped() {
         die "pisobot-watch.service is not installed."
     active="$(systemctl show pisobot-watch.service -p ActiveState --value)"
     [[ "$active" == inactive || "$active" == failed ]] || die "Stop pisobot-watch first (including any manual runs)."
+    [[ "$(systemctl show pisobot-watch.service -p MainPID --value)" == 0 ]] ||
+        die "Watcher still has a MainPID; refusing to proceed."
     if [[ "${1:-}" == disabled ]]; then
         [[ "$(systemctl show pisobot-watch.service -p UnitFileState --value)" == disabled ]] ||
             die "Disable pisobot-watch first; enabled/masked/static/unknown are not accepted."
@@ -88,6 +95,12 @@ guard_stopped() {
         [[ "$unit_state" == disabled || "$unit_state" == masked ]] ||
             die "Disable or mask pisobot-watch first; enabled/static/unknown are not accepted."
     fi
+}
+
+guard_fence() {
+    [[ -n "$TEST_ROOT" || "$STATE" == /var/lib/pisobot ]] ||
+        die "The loaded systemd startup guards require the canonical state path."
+    "$PYTHON" "$KIT_DIR/state.py" systemd-fence
 }
 
 guard_storage() {

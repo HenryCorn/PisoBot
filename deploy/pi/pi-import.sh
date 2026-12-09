@@ -5,8 +5,10 @@ source "$(dirname -- "$0")/common.bash"
 
 ARCHIVE="${PISOBOT_ARCHIVE:-}"
 SOURCE_HOST=""
+EXPECT_SOURCE=""
 RESTORE_TEST=0
 RECOVERY=0
+LOCAL_RECOVERY=0
 REPLACE_STATE=0
 ALLOW_OLDER=0
 COPY=""
@@ -15,14 +17,17 @@ while (( $# )); do
         --dry-run) DRY_RUN=1; shift ;;
         --restore-test) RESTORE_TEST=1; shift ;;
         --recovery) RECOVERY=1; shift ;;
+        --recover-local) LOCAL_RECOVERY=1; shift ;;
         --replace-state) REPLACE_STATE=1; shift ;;
         --allow-older-archive) ALLOW_OLDER=1; shift ;;
         --archive) [[ $# -ge 2 ]] || die "--archive needs a path"; ARCHIVE="$2"; shift 2 ;;
         --source-stopped) [[ $# -ge 2 ]] || die "--source-stopped needs a hostname"; SOURCE_HOST="$2"; shift 2 ;;
+        --expect-source) [[ $# -ge 2 && -n "$2" ]] || die "--expect-source needs a hostname"; EXPECT_SOURCE="$2"; shift 2 ;;
         --help)
             note "Usage: pi-import.sh --archive /absolute/file.age --source-stopped SOURCE [--recovery] [--dry-run]"
             note "       [--replace-state [--allow-older-archive]]   (only when the destination already holds state)"
-            note "Or: pi-import.sh --archive /absolute/file.age --restore-test [--dry-run]"
+            note "Or: pi-import.sh --archive /absolute/file.age --restore-test [--expect-source HOST] [--dry-run]"
+            note "Or: pi-import.sh --archive /absolute/file.age --recover-local [--replace-state]"
             note "Required: PISOBOT_EXPECT_HOST, PISOBOT_AGE_IDENTITY. Never enables the service."
             note "--replace-state also needs PISOBOT_AGE_RECIPIENTS: the existing state is first stored as a"
             note "verified encrypted copy in \$PISOBOT_PREVIOUS_DIR (default /var/backups/pisobot)."
@@ -32,12 +37,20 @@ while (( $# )); do
 done
 (( REPLACE_STATE || ! ALLOW_OLDER )) || die "--allow-older-archive only applies together with --replace-state."
 (( ! RESTORE_TEST || ! REPLACE_STATE )) || die "--replace-state does not apply to --restore-test (it never installs)."
+[[ -z "$EXPECT_SOURCE" || "$RESTORE_TEST" == 1 ]] || die "--expect-source is for restore drills; use --source-stopped for real imports."
+[[ "$LOCAL_RECOVERY" == 0 || ( "$RECOVERY" == 0 && "$RESTORE_TEST" == 0 && -z "$SOURCE_HOST" ) ]] ||
+    die "--recover-local is separate from peer import and restore drills."
 guard_host
 [[ "$ARCHIVE" == /*.age ]] || die "Choose an absolute .age archive path."
 guard_test_paths "$ARCHIVE"
 if (( ! RESTORE_TEST )); then
     guard_test_paths "$PREVIOUS_DIR"
-    [[ -n "$SOURCE_HOST" ]] || die "Acknowledge the fenced source with --source-stopped HOST."
+    if (( ! LOCAL_RECOVERY )); then
+        [[ -n "$SOURCE_HOST" ]] || die "Acknowledge the fenced source with --source-stopped HOST."
+        guard_peer "$SOURCE_HOST"
+    fi
+elif [[ -n "$EXPECT_SOURCE" ]]; then
+    guard_peer "$EXPECT_SOURCE"
 fi
 if (( DRY_RUN )); then
     note "Would verify encrypted SHA256, decrypt privately and check all hashes/SQLite/JSON."
@@ -62,24 +75,37 @@ if (( ! RESTORE_TEST )); then
         guard_stopped disabled
     fi
     guard_storage
+    if [[ "$ROLE" != vps || -n "$TEST_ROOT" ||
+          "$(systemctl show pisobot-watch.service -p LoadState --value)" != masked ]]; then
+        guard_fence
+    fi
 fi
 verify_checksum "$ARCHIVE"
 make_work
 decrypt_archive "$ARCHIVE" "$WORK/restored"
 if (( RESTORE_TEST )); then
-    "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored"
+    if [[ -n "$EXPECT_SOURCE" ]]; then
+        "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" drill "$EXPECT_SOURCE" "" "$PISOBOT_EXPECT_HOST"
+    else
+        "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored"
+    fi
     note "Restore-only drill complete; application compatibility and home-network access were not tested."
     exit 0
 fi
 MODE=final
 (( ! RECOVERY )) || MODE=recovery
 REVISION="$(revision)"
-"$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" "$MODE" "$SOURCE_HOST" "$REVISION"
+if (( LOCAL_RECOVERY )); then
+    "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" local-recovery "$PISOBOT_EXPECT_HOST" "$REVISION"
+else
+    "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" "$MODE" "$SOURCE_HOST" "$REVISION" "$PISOBOT_EXPECT_HOST"
+fi
 "$PYTHON" "$KIT_DIR/state.py" env-check "$WORK/restored/env/pisobot.env" "$STATE"
 [[ -x "$VENV/bin/python" ]] || die "Provision the virtualenv first."
 if [[ -z "$TEST_ROOT" ]]; then
-    "$VENV/bin/python" -c 'import sys; assert sys.version_info[:2] in ((3, 12), (3, 13)), "Python 3.12 or 3.13 required"'
-    "$VENV/bin/python" -c 'import anthropic' || die "Install requirements-extract.txt before importing the configured extractor."
+    runuser -u pisobot -- "$VENV/bin/python" -I -c 'import sys; assert sys.version_info[:2] in ((3, 12), (3, 13)), "Python 3.12 or 3.13 required"'
+    runuser -u pisobot -- "$VENV/bin/python" -I -c 'import anthropic' ||
+        die "Install requirements-extract.txt before importing the configured extractor."
     [[ "$(timedatectl show -p NTPSynchronized --value)" == yes ]] || die "Wait for time synchronization first."
 fi
 
@@ -175,18 +201,30 @@ if [[ -n "$TEST_ROOT" ]]; then
     env -i PATH="$PATH" HOME="$TEST_ROOT" PYTHONDONTWRITEBYTECODE=1 STORAGE=local PISOBOT_STATE_DIR="$STATE" \
         "$VENV/bin/python" -m pisobot.watch --once --dry-run > "$WORK/dry-run.log" 2>&1
 else
-    runuser -u pisobot -- env -i PATH=/usr/bin:/bin HOME=/nonexistent PYTHONDONTWRITEBYTECODE=1 \
-        "$VENV/bin/python" -m unittest discover -s tests > "$WORK/unit-tests.log" 2>&1
+    # Older VPS/Pi installs predate the build account; provisioned Pis use it.
+    TEST_USER=pisobot
+    if id pisobot-build >/dev/null 2>&1; then
+        TEST_USER=pisobot-build
+    fi
+    systemd-run --quiet --wait --pipe --collect --unit=pisobot-migration-tests \
+        -p "User=$TEST_USER" -p "WorkingDirectory=$APP" \
+        -p PrivateTmp=true -p PrivateNetwork=true -p ProtectHome=true -p ProtectSystem=strict \
+        -p "InaccessiblePaths=$STATE $ENV_FILE" -p NoNewPrivileges=true -p RuntimeMaxSec=30min \
+        /usr/bin/env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
+        /bin/bash -euc 'export HOME="$(mktemp -d)" PISOBOT_STATE_DIR="$(mktemp -d)"
+            exec "$1" -W ignore::ResourceWarning -m unittest discover -s tests' \
+        migration-tests "$VENV/bin/python" > "$WORK/unit-tests.log" 2>&1
     systemd-run --quiet --wait --pipe --collect --unit=pisobot-migration-check \
         -p User=pisobot -p Group=pisobot -p "WorkingDirectory=$APP" \
         -p "EnvironmentFile=$ENV_FILE" -p Environment=PYTHONDONTWRITEBYTECODE=1 \
-        -p UMask=0077 -p NoNewPrivileges=true \
+        -p UMask=0077 -p NoNewPrivileges=true -p ProtectSystem=strict -p ProtectHome=true \
+        -p PrivateTmp=true -p RestrictSUIDSGID=true -p "ReadWritePaths=$STATE" \
+        -p RuntimeMaxSec=30min -p TimeoutStopSec=180s \
         "$VENV/bin/python" -m pisobot.watch --once --dry-run > "$WORK/dry-run.log" 2>&1
 fi
 "$PYTHON" "$KIT_DIR/state.py" seen-check "$WORK/restored/state" "$STATE"
 "$PYTHON" "$KIT_DIR/state.py" permissions "$STATE" "$ENV_FILE" "$UID_STATE" "$GID_STATE"
-"$PYTHON" "$KIT_DIR/state.py" handoff "$STATE" clear
-rm -- "$STATE/.import-in-progress"
+"$PYTHON" "$KIT_DIR/state.py" complete-import "$STATE" "$ENV_FILE"
 note "IMPORT OK: unit tests and dry-run scan passed; seen state unchanged; permissions applied."
 if [[ -n "$COPY" ]]; then
     note "Replaced state remains available only as the encrypted copy $COPY; delete it after the next verified nightly backup."

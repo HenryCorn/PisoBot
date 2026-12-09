@@ -1,5 +1,8 @@
 # PisoBot on a Raspberry Pi: migration kit
 
+For the `raspicuatro` → `raspicinco` migration, use [pi5-move.md](pi5-move.md).
+This README and `cutover.md` describe the original VPS → Pi 4 move.
+
 **The Pi can replace the VPS completely. You do not need both subscriptions/
 machines for the current bot.** Keep Hostinger through cutover and a 24-hour
 soak for easy rollback. Afterwards either keep it as an encrypted off-box
@@ -559,8 +562,8 @@ durable substitute for the original or bypass the failed barrier.
 3. If retrying from the known encrypted final archive, remove **only**
    `/var/lib/pisobot/.import-in-progress` after that review, then re-run import
    with `--replace-state` and the recipients file. To return to the original
-   state instead, select the first encrypted safety copy, add `--recovery`,
-   and acknowledge its recorded source hostname. Use `--allow-older-archive`
+   state instead, select the first encrypted safety copy and use `--recover-local`
+   in place of `--source-stopped HOST`. Use `--allow-older-archive`
    only after accepting the loss of later changes.
    If a crash left `/etc/pisobot/.pisobot.env.import`, inspect and remove only
    that stale staging file too. Never remove state or WAL files from a running
