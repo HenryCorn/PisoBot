@@ -506,6 +506,8 @@ class OpenRentWafTests(unittest.TestCase):
                 self.assertFalse(openrent.refine(homes[0]))
                 self.assertTrue(homes[0].detail_unavailable)
                 self.assertEqual(mint.call_count, 1)
+        self.assertEqual(waf.metrics_snapshot(),
+                         {"mints_total": 1, "last_mint_success": True})
 
     def test_persistent_202_and_405_captcha_fail_fetch_loudly_and_enforce_120s_cooldown(self):
         os.environ["OPENRENT_WAF_BROWSER"] = "1"

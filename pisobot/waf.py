@@ -39,6 +39,8 @@ DEBIAN_CHANGELOG = "/usr/share/doc/chromium/changelog.Debian.gz"
 
 _lock = threading.Lock()
 _last_mint_at = None
+_mints_total = 0
+_last_mint_success = None
 _cycle_local = threading.local()
 _ua_major = None
 
@@ -102,11 +104,24 @@ def cycle():
 
 def reset_state():
     """Clear process-local cooldown and cycle counters (for tests)."""
-    global _last_mint_at
+    global _last_mint_at, _mints_total, _last_mint_success
     with _lock:
         _last_mint_at = None
+        _mints_total = 0
+        _last_mint_success = None
     _cycle_local.depth = 0
     _cycle_local.mints = 0
+
+
+def metrics_snapshot():
+    with _lock:
+        return {"mints_total": _mints_total, "last_mint_success": _last_mint_success}
+
+
+def _record_mint_result(success):
+    global _last_mint_success
+    with _lock:
+        _last_mint_success = bool(success)
 
 
 def _ws_send(sock, opcode, payload):
@@ -441,7 +456,7 @@ def _evict_token():
 
 
 def _claim_mint_slot():
-    global _last_mint_at
+    global _last_mint_at, _mints_total
     if getattr(_cycle_local, "mints", 0) >= 1:
         return False
     now = time.monotonic()
@@ -449,6 +464,7 @@ def _claim_mint_slot():
         if _last_mint_at is not None and (now - _last_mint_at) < MINT_COOLDOWN_S:
             return False
         _last_mint_at = now
+        _mints_total += 1
     _cycle_local.mints = getattr(_cycle_local, "mints", 0) + 1
     return True
 
@@ -476,7 +492,13 @@ def page(url, **kw):
             reason = "cycle_cap" if getattr(_cycle_local, "mints", 0) >= 1 else "cooldown"
             log.info("openrent_waf_mint skipped=%s", reason)
             raise
-        _store_token(mint_token())
+        try:
+            minted = mint_token()
+        except Exception:
+            _record_mint_result(False)
+            raise
+        _record_mint_result(True)
+        _store_token(minted)
         net.clear_cooldown(HOST)
         try:
             return net.page(url, **kw)
