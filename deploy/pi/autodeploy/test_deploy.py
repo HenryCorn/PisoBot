@@ -140,8 +140,19 @@ class TransactionBase(unittest.TestCase):
         self.addCleanup(self.ci.stop)
         self.controller = FakeController(self.config)
         self.controller.initialize()
-        self.controller.migrate(self.source, self.root / "venv", self.old)
+        self.adopt_baseline()
         self.new = self.commit()
+
+    def adopt_baseline(self):
+        """Fixture baseline with a pre-existing venv, so venv-reuse paths stay observable."""
+        target = self.controller.releases / self.old
+        self.controller.git("--git-dir", self.controller.cache, "fetch", "--no-tags", self.source, self.old)
+        self.controller.git("--git-dir", self.controller.cache, "worktree", "add", "--detach", target, self.old)
+        deploy.switch(self.controller.current, target)
+        deploy.switch(self.controller.runtime_venv, self.root / "venv")
+        now = deploy.time.time()
+        deploy.save_json(self.controller.meta / f"{self.old}.json",
+                         {"venv": str(self.root / "venv"), "staged_at": now, "deployed_at": now})
 
     def commit(self, requirements=None, **files):
         with (self.source / "app.py").open("a") as handle:

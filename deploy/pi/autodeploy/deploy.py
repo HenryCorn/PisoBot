@@ -570,7 +570,7 @@ class Controller:
 
     def selected(self):
         if not self.current.is_symlink() or not self.runtime_venv.is_symlink():
-            raise DeployError("Run the one-time migration or bootstrap before deployment")
+            raise DeployError("Run bootstrap (pi-provision.sh --release for PisoBot) before deployment")
         target = pathlib.Path(os.readlink(self.current))
         if target.parent != self.releases:
             raise DeployError("Current pointer is outside releases")
@@ -1140,36 +1140,6 @@ class Controller:
                 secure(path, directory=True)
                 shutil.rmtree(path)
 
-    def migrate(self, source, original_venv, approved):
-        source, original_venv = pathlib.Path(source), pathlib.Path(original_venv)
-        secure(source, directory=True)
-        if original_venv != self.root / "venv":
-            raise DeployError("Keep the original venv at its existing absolute path")
-        self.venv(str(original_venv))
-        if (not ci_gate.SHA.fullmatch(approved)
-                or self.git("-c", f"safe.directory={source}", "-C", source,
-                            "rev-parse", "HEAD").strip() != approved
-                or self.git("-c", f"safe.directory={source}", "-C", source,
-                            "status", "--porcelain", "--untracked-files=all").strip()
-                or (source / ".env").exists() or (source / ".env").is_symlink()):
-            raise DeployError("Source must be the approved, clean checkout without .env")
-        target = self.releases / approved
-        if not target.exists():
-            self.git("--git-dir", self.cache, "fetch", "--no-tags", source, approved)
-            self.git("--git-dir", self.cache, "worktree", "add", "--detach", target, approved)
-        self.release(approved)
-        sync_tree(target)
-        for link, value in ((self.current, target), (self.runtime_venv, original_venv)):
-            if link.exists() or link.is_symlink():
-                if not link.is_symlink() or pathlib.Path(os.readlink(link)) != value:
-                    raise DeployError("Migration would replace an existing unexpected pointer")
-            else:
-                switch(link, value)
-        save_json(self.meta / f"{approved}.json", {
-            "venv": str(original_venv), "staged_at": time.time(), "deployed_at": time.time(),
-        })
-        self.log(f"MIGRATED pointers to {approved}; original checkout/venv untouched; service not restarted")
-
     def run(self):
         self.recover()
         data = read_json(self.status)
@@ -1227,10 +1197,6 @@ def main(argv=None):
     commands.add_parser("verify")
     recovery = commands.add_parser("recover")
     recovery.add_argument("--boot", action="store_true")
-    migration = commands.add_parser("migrate")
-    migration.add_argument("--source", required=True)
-    migration.add_argument("--venv", required=True)
-    migration.add_argument("--approved-sha", required=True)
     bootstrap = commands.add_parser("bootstrap")
     bootstrap.add_argument("--sha", required=True)
     rollback = commands.add_parser("rollback")
@@ -1245,9 +1211,7 @@ def main(argv=None):
         controller = Controller(Config.load(args.config))
         with controller.lock():
             controller.initialize()
-            if args.mode == "migrate":
-                controller.migrate(args.source, args.venv, args.approved_sha)
-            elif args.mode == "bootstrap":
+            if args.mode == "bootstrap":
                 controller.bootstrap(args.sha)
             elif args.mode == "recover":
                 controller.recover(boot=args.boot)

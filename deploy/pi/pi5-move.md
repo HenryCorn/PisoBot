@@ -15,6 +15,11 @@ console-verified public key, especially after reflashing. Stop on any hostname,
 host key, guard, status, or verification mismatch. Open a new block only after
 the previous one succeeds.
 
+Order on the Pi 5: **provision** (step 2; installs the kit and controller and
+bootstraps the approved release into `/opt/pisobot/releases/<sha>` with
+`current`/`runtime-venv`) → **import** (steps 3-4) → off-box backup (step 5)
+→ **deployer** activation (step 6) → **timer** (last line of step 6).
+
 ## 1. Verify and stage the exact source release
 
 **Pi 4, read-only:**
@@ -81,10 +86,14 @@ KIT=/opt/pisobot/pi5-kit
 ## 2. Provision the Pi 5 and exchange public keys
 
 **Pi 5:** verify the host and passwordless sudo. Start with no PisoBot
-installation or active watcher. Do not run the controller's legacy migration
-script from `/opt/pisobot/app`; there is no legacy Pi 5 checkout. Create the
-baseline as a true Git worktree of the deployer's cache so the controller
-can later prune it.
+installation or active watcher. Provisioning installs straight into the
+auto-deployer's layout: it installs the kit, the controller
+(`/opt/autodeploy`, `/etc/autodeploy/pisobot.conf`, template units) and then
+runs `deploy.py bootstrap --sha "$SHA"`, which fetches `main` into
+`/opt/pisobot/cache.git`, creates the worktree `releases/$SHA`, builds its venv
+as `pisobot-build`, runs the full app suite in the isolated sandbox and only
+then creates `current` and `runtime-venv`. There is no `/opt/pisobot/app` or
+`/opt/pisobot/venv` on the Pi 5.
 
 ```sh
 test "$(hostname -s)" = raspicinco
@@ -97,13 +106,7 @@ sudo -n apt-get update
 sudo -n apt-get install -y git ca-certificates
 SHA=b8b3b38116353ddf2163140782afa3775f006094  # replace only with the verified approved source SHA
 KIT=/opt/pisobot/pi5-kit
-sudo -n install -d -m 755 /opt/pisobot/releases
-test ! -e /opt/pisobot/cache.git
-sudo -n git init --bare /opt/pisobot/cache.git
-sudo -n git --git-dir=/opt/pisobot/cache.git remote add origin https://github.com/HenryCorn/PisoBot.git
-sudo -n git --git-dir=/opt/pisobot/cache.git fetch --no-tags origin refs/heads/main
-sudo -n git --git-dir=/opt/pisobot/cache.git merge-base --is-ancestor "$SHA" FETCH_HEAD
-sudo -n git --git-dir=/opt/pisobot/cache.git worktree add --detach "/opt/pisobot/releases/$SHA" "$SHA"
+test ! -e /opt/pisobot/current
 sudo -n env PISOBOT_EXPECT_HOST=raspicinco PISOBOT_EXPECT_ARCH=aarch64 \
   bash "$KIT/pi-provision.sh" --root-disk --release "$SHA" --dry-run
 sudo -n env PISOBOT_EXPECT_HOST=raspicinco PISOBOT_EXPECT_ARCH=aarch64 \
@@ -114,31 +117,26 @@ timedatectl show -p NTPSynchronized --value
 systemctl show pisobot-watch.service pisobot-backup.timer -p Id -p ActiveState -p UnitFileState
 ```
 
-Require `PROVISION OK`, NTP `yes`, and both units inactive/disabled. The
-watcher already uses `current` and `runtime-venv`; the baseline venv stays
-in `/opt/pisobot/venv` at its build path. Keep both auto-deploy timers off
-throughout the migration. The Pi 5's age identity was generated locally in
+Require `BOOTSTRAPPED`, the Pillow check, `PROVISION OK`, NTP `yes`, and the
+watcher, backup and auto-deploy timers inactive/disabled. The SHA must be an
+ancestor of `main` (bootstrap refuses otherwise). The watcher's `autodeploy.conf`
+drop-in runs it from `current`/`runtime-venv` after `autodeploy-recover@pisobot`.
+Bootstrap logs are in `/opt/pisobot/deploy-logs/`. A re-run keeps the selected
+release (the deployer owns upgrades) and only refreshes system configuration.
+Keep the auto-deploy timer off throughout the migration. The Pi 5's age identity was generated locally in
 `/etc/pisobot/backup.agekey` (root 0600); its private key never transits either
 peer or the laptop. Arrange an owner-controlled disaster recovery recipient
 whose private identity is already kept offline, not on Pi 4. Pi 5 nightly
 archives must be decryptable by Pi 5 and this recovery identity **only**.
 
-Before stopping the Pi 4, run the fake-state kit suite as `dwight` on
-Pi 5 and the real app suite from the verified commit in a **separate
-nonproduction checkout**. The kit suite includes real `age` and a
-`--restore-test --expect-source` import and never uses the installed paths,
-production credentials, or system units:
+Bootstrap already ran the real app suite from the verified commit in the
+isolated sandbox (`/opt/pisobot/deploy-logs/$SHA-test.log`). Before stopping
+the Pi 4, run the fake-state kit suite as `dwight` on Pi 5. It includes real
+`age` and a `--restore-test --expect-source` import and never uses the
+installed paths, production credentials, or system units:
 
 ```sh
-cd "$HOME"
-git clone --no-checkout https://github.com/HenryCorn/PisoBot.git pisobot-pi5-rehearsal
-cd pisobot-pi5-rehearsal
-git checkout --detach "$SHA"
-log="$HOME/pisobot-pi5-app.log"
-/opt/pisobot/venv/bin/python -m unittest discover -s tests >"$log" 2>&1 || {
-  grep -E '^Ran |^FAILED' "$log"; exit 1;
-}
-grep -E '^Ran |^OK|^FAILED' "$log"
+sudo -n grep -E '^Ran |^OK|^FAILED' "/opt/pisobot/deploy-logs/$SHA-test.log"
 log="$HOME/pisobot-pi5-kit.log"
 python3 -m unittest discover -s /opt/pisobot/pi5-kit >"$log" 2>&1 || {
   grep -E '^Ran |^FAILED' "$log"; exit 1;
@@ -203,10 +201,13 @@ Keep these timers disabled during the move. Restart the watcher immediately afte
 even if the export fails; no handoff marker is set by `--quiesced`.
 
 ```sh
-sudo -n systemctl disable --now pisobot-backup.timer autodeploy@pisobot.timer
+sudo -n systemctl disable --now pisobot-backup.timer
 test "$(systemctl show pisobot-backup.service -p ActiveState --value)" = inactive
-test "$(systemctl show autodeploy@pisobot.service -p ActiveState --value)" = inactive
-sudo -n test ! -e /opt/pisobot/transaction.json
+if [ "$(systemctl show autodeploy@pisobot.timer -p LoadState --value)" = loaded ]; then
+  sudo -n systemctl disable --now autodeploy@pisobot.timer
+  test "$(systemctl show autodeploy@pisobot.service -p ActiveState --value)" = inactive
+  sudo -n test ! -e /opt/pisobot/transaction.json
+fi
 test "$(systemctl show pisobot-watch.service -p UnitFileState --value)" = enabled
 sudo -n install -d -o root -g root -m 700 /var/backups/pisobot
 sudo -n flock -n /run/lock/pisobot-maintenance.lock /bin/bash -euc '
@@ -458,34 +459,38 @@ of the dedicated writer key. Keep a separately controlled recovery copy as
 well. On the Pi 4, checks should list only ciphertext/checksums/publication
 markers; never decrypt nightlies there.
 
-## 6. Controller and shared host handoff
+## 6. Activate the auto-deployer, then the timer
 
-After a verified backup and stable live cycle, follow the BOSS's separately
-reviewed auto-deploy installation. Do not run `migrate-pisobot.sh` (legacy
-source path). In `/etc/autodeploy/pisobot.conf` use the `backup_hook` command
-`["/opt/pisobot/migration/backup-for-deploy.sh"]`, not the legacy SCP hook.
-Install the recovery unit and watcher drop-in, then register the baseline
-already at the correct paths:
+The controller, its configuration (with `backup_hook`
+`["/opt/pisobot/migration/backup-for-deploy.sh"]`), the recovery unit and the
+watcher drop-in were installed by provisioning, and the release was
+bootstrapped there; nothing is migrated. After a verified backup (step 5) and
+a stable live cycle (step 4), with the watcher active and enabled:
 
 ```sh
-SHA="$(sudo -n git -C /opt/pisobot/current rev-parse HEAD)"
-sudo -n /usr/bin/python3 /opt/autodeploy/deploy.py --config /etc/autodeploy/pisobot.conf \
-  migrate --source "/opt/pisobot/releases/$SHA" --venv /opt/pisobot/venv --approved-sha "$SHA"
 sudo -n /usr/bin/python3 /opt/autodeploy/deploy.py --config /etc/autodeploy/pisobot.conf verify
-sudo -n systemctl daemon-reload
-sudo -n systemctl start autodeploy-recover@pisobot.service
+systemctl show autodeploy-recover@pisobot.service -p ActiveState -p Result
 ```
 
-Keep the timer off until the controller's isolated suite, recovery/rollback
-and exact main CI/approval gates pass. Follow boss2's FlightWatch/Hermes
-runbooks for their migration/backup/peer-check. Replace their placeholder
-`flightwatch-pi5` hostname with `raspicinco`; skip the older VPS-layout
-PisoBot instructions. The provisioner already creates `pisobot` and
-`pisobot-build`; don't recreate them or share groups. FlightWatch/Hermes
-retain their distinct users, bots, services and backups. Agree on journald
-limits and OS update windows; no UFW or Tailscale settings are changed by
-this kit. Keep the Pi 4 as backup/peer-check only after all old apps are
-fenced.
+Require `VERIFIED` and the recovery unit `active`/`success`. Run one controlled
+approved `main` change and a `rollback` (see `autodeploy/README.md`), confirm a
+real owner alert and an external dead-man monitor, and choose the health timeout
+from observed cycle duration. Only then, last:
+
+```sh
+sudo -n systemctl start autodeploy@pisobot.service
+sudo -n systemctl enable --now autodeploy@pisobot.timer
+```
+
+Follow boss2's FlightWatch/Hermes runbooks for their migration/backup/peer-check
+(FlightWatch uses the same controller with `bootstrap`; see
+`autodeploy/README.md`). Replace their placeholder `flightwatch-pi5` hostname with
+`raspicinco`; skip the older VPS-layout PisoBot instructions. The provisioner
+already creates `pisobot` and `pisobot-build`; don't recreate them or share
+groups. FlightWatch/Hermes retain their distinct users, bots, services and
+backups. Agree on journald limits and OS update windows; no UFW or Tailscale
+settings are changed by this kit. Keep the Pi 4 as backup/peer-check only after
+all old apps are fenced.
 
 ## Rollback: preserve the newest state
 

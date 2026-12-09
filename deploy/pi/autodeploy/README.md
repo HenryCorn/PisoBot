@@ -82,30 +82,18 @@ permits old-code startup. Malformed state or recovery failures block startup.
 
 ## PisoBot backup and compatibility
 
-The installed `pisobot-backup.sh` reads the owner's existing private
-`/etc/pisobot/backup.env`. It passes the previous real worktree and venv as
-`PISOBOT_APP_DIR`/`PISOBOT_VENV_DIR` to the installed migration kit, runs
-`vps-export.sh --quiesced --archive ...` with Pi role, checks the checksum,
-uploads ciphertext to the configured separate SSH host, downloads it again,
-compares it, and runs `pi-import.sh --restore-test` before switching.
-Neither helper reacquires the maintenance lock in these modes.
-Ciphertext is retained under `/var/backups/pisobot/autodeploy`; manage that
-retention separately under the existing off-box backup policy.
-
-Until an off-box host exists, `PISOBOT_BACKUP_LOCAL_ONLY=1` (with no
-`PISOBOT_BACKUP_TARGET`) keeps the encrypted, checksum-verified and
-restore-tested archive on the Pi only, retaining the five newest. That guards
-against a bad release, not against losing the SD card.
-
-Required existing backup settings: `PISOBOT_EXPECT_HOST`, age recipients and
-restore-test identity, SSH target and private remote directory. No secret
-values are shipped here. The installed migration kit must include the reviewed
-`sync-main` OpenRent environment support; update older copies using its runbook.
-The deployment hook pins state/environment paths to the app configuration.
-`pisobot-backup-autodeploy.conf` keeps ordinary nightly
-backups pointing at the actually selected release rather than the old checkout.
-Both backup paths force the system Python for the stdlib migration helpers:
-root must not execute an application venv's package startup hooks.
+`backup_hook` is the migration kit's `/opt/pisobot/migration/backup-for-deploy.sh`
+(installed by `pi-provision.sh`). The controller runs it only after stopping the
+watcher, under the maintenance lock, passing the previous release and venv as
+`AUTODEPLOY_CURRENT`/`AUTODEPLOY_VENV` and the configured
+`AUTODEPLOY_STATE_DIR`/`AUTODEPLOY_ENV_FILE`. It reads the owner's private
+`/etc/pisobot/backup.env`, runs `vps-export.sh --quiesced` and publishes the
+ciphertext through the same `backup-offbox.sh`/receiver flow as the nightly
+backup (see `../pi5-move.md` step 5). A failed hook aborts the deployment and
+restarts the previous release. Both backup paths force the system Python for the
+stdlib migration helpers: root must not execute an application venv's package
+startup hooks. The nightly `pisobot-backup.service` uses `current`/`runtime-venv`
+via provisioning's `00-release-layout.conf` drop-in.
 
 Every auto-deployable release must remain state-compatible with its predecessor,
 including after a partial live cycle. Review schema/state changes manually;
@@ -119,80 +107,36 @@ reviewed PRs/current Tests checks/no force pushes, audit old schedulers, and
 verify the Pi cutover/off-box backup. Keep the VPS fenced. Approve workflow
 and deployment-code changes deliberately. Review this branch before installing.
 
-On the laptop, copy only this directory to `/tmp/pisobot-autodeploy-install`
-on the Pi. The commands below assume those reviewed files are in that directory.
-Do not copy application state or credentials into the repository.
+PisoBot has one installation path, in `../pi5-move.md`:
 
-```sh
-scp -r deploy/pi/autodeploy dwight@raspicinco.local:/tmp/pisobot-autodeploy-install
-```
-
-On the Pi, ensure Python 3.13 venv support, Git, coreutils, and Node (needed by
-the offline PisoBot suite) are installed:
-
-```sh
-sudo apt-get update
-sudo apt-get install python3-venv git nodejs
-```
-
-CI uses Node 24; the isolated verification below checks the Pi's installed
-version too. Verify the original venv satisfies both approved requirements
-manifests before reuse. SD-card rehearsals took about 14-36 minutes; individual
-commands default to 30-minute bounds and the polling unit to four hours. Review these
-bounds alongside the health timeout before unattended use.
-
-Create a dedicated build account with no access to the service's state/config:
-
-```sh
-sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin pisobot-build
-sudo install -d -o root -g root -m 755 /opt/autodeploy /etc/autodeploy /opt/pisobot/migration/autodeploy
-sudo install -o root -g root -m 644 /tmp/pisobot-autodeploy-install/deploy.py /tmp/pisobot-autodeploy-install/ci_gate.py /opt/autodeploy/
-sudo install -o root -g root -m 755 /tmp/pisobot-autodeploy-install/pisobot-backup.sh /tmp/pisobot-autodeploy-install/migrate-pisobot.sh /opt/pisobot/migration/autodeploy/
-sudo install -o root -g root -m 644 /tmp/pisobot-autodeploy-install/pisobot.conf /etc/autodeploy/pisobot.conf
-sudo install -o root -g root -m 644 /tmp/pisobot-autodeploy-install/autodeploy@.service /tmp/pisobot-autodeploy-install/autodeploy@.timer /tmp/pisobot-autodeploy-install/autodeploy-recover@.service /etc/systemd/system/
-sudo /opt/pisobot/migration/autodeploy/migrate-pisobot.sh
-sudo /usr/bin/python3 /opt/autodeploy/deploy.py --config /etc/autodeploy/pisobot.conf verify
-sudo systemctl daemon-reload
-sudo systemctl start autodeploy-recover@pisobot.service
-```
-
-If the build account already exists, inspect it instead of recreating/changing
-it. The migration insists on clean approved `b8b3b38`, leaves `/opt/pisobot/app`
-and `/opt/pisobot/venv` intact, creates baseline worktree/pointers, and does not
-stop/restart the live service or touch its state. A correct partial migration
-can be rerun. Verification is isolated and does not poll Telegram.
-
-Install the drop-ins during one locked service restart:
-
-```sh
-sudo flock -n /run/lock/pisobot-maintenance.lock /bin/bash -euc '
-  systemctl stop pisobot-watch.service
-  test "$(systemctl show pisobot-watch.service -p MainPID --value)" = 0
-  install -d -o root -g root -m 755 /etc/systemd/system/pisobot-watch.service.d /etc/systemd/system/pisobot-backup.service.d
-  install -o root -g root -m 644 /tmp/pisobot-autodeploy-install/pisobot-watch-autodeploy.conf /etc/systemd/system/pisobot-watch.service.d/autodeploy.conf
-  install -o root -g root -m 644 /tmp/pisobot-autodeploy-install/pisobot-backup-autodeploy.conf /etc/systemd/system/pisobot-backup.service.d/autodeploy.conf
-  systemctl daemon-reload
-  systemctl start pisobot-watch.service
-'
-```
-
-Check a fresh cycle and unchanged restart count yourself. Run a controlled
-approved main change and rollback, verify a real owner alert, choose the
-health timeout from observed cycle duration, and configure an independent
-external dead-man monitor (not the nightly backup's monitor). Alert delivery
-failures are logged without tokens/URLs, fail the polling oneshot without
-undoing a healthy deployment, and are queued for the next run; Pi/network
-failure can prevent all alerts. Only then enable:
+1. **Provision** (step 2): `pi-provision.sh --release <approved-sha>` creates
+   `pisobot`/`pisobot-build`, installs the kit, this controller
+   (`/opt/autodeploy`, `/etc/autodeploy/pisobot.conf`, template units, the
+   watcher's `autodeploy.conf` drop-in) and runs
+   `deploy.py bootstrap --sha <approved-sha>`. The release is built and tested in
+   the sandbox before `current`/`runtime-venv` exist; the service is not started.
+2. **Import** state (steps 3-4); the watcher goes live after
+   `autodeploy-recover@pisobot` has run.
+3. **Deployer** activation (step 6): `deploy.py ... verify`, a controlled change
+   and `rollback`, a real owner alert, an external dead-man monitor, and a health
+   timeout chosen from observed cycles.
+4. **Timer**, last:
 
 ```sh
 sudo systemctl start autodeploy@pisobot.service
 sudo systemctl enable --now autodeploy@pisobot.timer
 ```
 
+On the Pi 5 (microSD), a PisoBot build plus sandboxed suite took about 4.5
+minutes (648 tests in about 250 s) and FlightWatch about 80 s (176 tests in 53 s);
+commands default to 30-minute bounds and the polling unit to four hours. Alert delivery failures
+are logged without tokens/URLs, fail the polling oneshot without undoing a
+healthy deployment, and are queued for the next run; Pi/network failure can
+prevent all alerts.
+
 Template units are app-agnostic; install another reviewed JSON file under
 `/etc/autodeploy/<name>.conf`, use a different build user/state/lock/service and
 installed backup hook, and point that app's service at its own pointers.
-PisoBot's scripts/drop-ins are intentionally app-specific.
 
 ### FlightWatch (fresh install with `bootstrap`)
 
@@ -224,18 +168,17 @@ sudo /usr/bin/python3 /opt/autodeploy/deploy.py --config /etc/autodeploy/pisobot
 
 Do not restart a failed/fenced service or delete a journal/lock without resolving
 the cause. `retry` explicitly clears SHA suppression/backoff; it does not deploy.
-To revert the *layout* to the untouched original approved checkout, keep the
-timer/controller stopped and remove **only** these two new drop-ins under the
-maintenance lock, reload systemd, then start/check the old service. Preserve
-the existing Pi fencing and OpenRent drop-ins. Never automatically restore a
-backup over newer application state.
+There is no pre-deployer layout to revert to on the Pi 5; roll back between
+retained releases. Never automatically restore a backup over newer application
+state.
 
 ## Tests and isolated Pi rehearsal
 
 ```sh
 python -m unittest discover -s tests
 python -m unittest discover -s deploy/pi/autodeploy
-bash -n deploy/pi/autodeploy/migrate-pisobot.sh deploy/pi/autodeploy/pisobot-backup.sh
+python -m unittest discover -s deploy/pi   # kit suite; needs age
+bash -n deploy/pi/pi-provision.sh deploy/pi/backup-for-deploy.sh
 ```
 
 `rehearse_pi.py` requires Linux root, network (pip downloads tiny packages)

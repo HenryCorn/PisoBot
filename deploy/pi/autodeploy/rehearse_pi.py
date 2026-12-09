@@ -75,7 +75,6 @@ class PiRehearsal(unittest.TestCase):
         )
         self.write_app()
         self.old = self.commit()
-        command("/usr/bin/python3", "-m", "venv", "--without-pip", self.app / "venv")
         hook = ROOT / "backup.sh"
         hook.write_text(
             "#!/bin/bash\nset -euo pipefail\n"
@@ -99,7 +98,7 @@ class PiRehearsal(unittest.TestCase):
         self.controller = deploy.Controller(deploy.Config.load(self.config_path))
         with self.controller.lock():
             self.controller.initialize()
-            self.controller.migrate(self.repo, self.app / "venv", self.old)
+            self.controller.bootstrap(self.old)
         code = pathlib.Path(__file__).resolve().parent / "deploy.py"
         UNITS[1].write_text(
             "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
@@ -184,7 +183,7 @@ class PiRehearsal(unittest.TestCase):
         first = self.commit()
         self.run_controller()
         self.assertEqual(self.controller.selected()[0].name, first)
-        self.assertEqual(self.controller.selected()[1], self.app / "venv")
+        self.assertEqual(self.controller.selected()[1], self.app / "venvs" / self.old)
         self.assertTrue((ROOT / "fake-backup").exists())
         print("SCENARIO deploy + unprivileged isolation + unchanged requirements: PASS")
 

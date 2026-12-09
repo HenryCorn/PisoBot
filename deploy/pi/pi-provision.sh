@@ -17,7 +17,8 @@ while (( $# )); do
             STORAGE_CHOICE="$2"; shift 2 ;;
         --help)
             note "Usage: pi-provision.sh [--state-uuid EXT4-UUID | --root-disk] [--release SHA] [--dry-run]"
-            note "First run requires a storage choice. Re-runs reuse it. Never formats a disk or starts the bot."
+            note "First run requires a storage choice and the approved --release SHA. Re-runs reuse both."
+            note "Builds the release with the auto-deployer (bootstrap). Never formats a disk or starts the bot."
             exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -26,26 +27,30 @@ guard_host
 [[ "$ROLE" == pi ]] || die "Provisioning is Pi-only."
 [[ -z "$TEST_ROOT" ]] || die "Provisioning cannot run in fake-state mode."
 [[ "$STATE" == /var/lib/pisobot && "$ENV_FILE" == /etc/pisobot/pisobot.env &&
-   "$APP" == /opt/pisobot/app && "$VENV" == /opt/pisobot/venv ]] || die "Provisioning uses the canonical VPS-compatible paths."
+   "$APP" == /opt/pisobot/app && "$VENV" == /opt/pisobot/venv ]] || die "Provisioning uses the canonical paths."
+# The Pi always uses the auto-deployer's release layout; there is no /opt/pisobot/app or /opt/pisobot/venv.
+APP=/opt/pisobot/current
+VENV=/opt/pisobot/runtime-venv
+DEPLOYER=/opt/autodeploy
+DEPLOY_CONF=/etc/autodeploy/pisobot.conf
 # shellcheck disable=SC1091
 source /etc/os-release
-if [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]]; then
-    PYTHON_VERSION=3.12
-    PYTHON_PACKAGES=(python3.12 python3.12-venv)
-elif [[ ( "$ID" == debian || "$ID" == raspbian ) && "$VERSION_ID" == 13 ]]; then
-    PYTHON_VERSION=3.13
-    PYTHON_PACKAGES=(python3 python3-venv)
+[[ ( "$ID" == debian || "$ID" == raspbian ) && "$VERSION_ID" == 13 ]] ||
+    die "Use Raspberry Pi OS Lite/Debian 13 (Python 3.13); see the OS/Python section."
+PACKAGES=(ca-certificates age git nodejs chromium python3 python3-venv openssh-client unattended-upgrades systemd-timesyncd)
+[[ -f "$KIT_DIR/autodeploy/deploy.py" && -f "$KIT_DIR/autodeploy/pisobot.conf" ]] ||
+    die "The kit must include deploy/pi/autodeploy (stage the whole deploy/pi tree)."
+if [[ -L "$APP" ]]; then
+    CURRENT="$(readlink -- "$APP")"
+    [[ "$CURRENT" =~ ^/opt/pisobot/releases/[a-f0-9]{40}$ ]] || die "Unexpected current pointer; inspect it first."
+    [[ -z "$RELEASE" || "$CURRENT" == "/opt/pisobot/releases/$RELEASE" ]] ||
+        die "Already provisioned with another release; the deployer owns upgrades (run/rollback)."
+    RELEASE="${CURRENT##*/}"
+    BOOTSTRAP=0
 else
-    die "Use Raspberry Pi OS/Debian 13 or Ubuntu Server 24.04 ARM64; see the OS/Python section."
-fi
-PACKAGES=(ca-certificates age git nodejs openssh-client unattended-upgrades systemd-timesyncd)
-if [[ "$PYTHON_VERSION" == 3.13 ]]; then
-    PACKAGES+=(chromium)
-elif [[ -n "$RELEASE" ]]; then
-    die "The release-layout installation requires Raspberry Pi OS Lite/Debian 13."
-fi
-if [[ -n "$RELEASE" ]]; then
-    APP="/opt/pisobot/releases/$RELEASE"
+    [[ ! -e "$APP" ]] || die "Refusing to replace a non-symlink $APP."
+    [[ -n "$RELEASE" ]] || die "First provisioning needs --release with the approved full commit SHA."
+    BOOTSTRAP=1
 fi
 if [[ -f /etc/pisobot/pi-storage ]]; then
     EXISTING="$(cat /etc/pisobot/pi-storage)"
@@ -57,13 +62,17 @@ fi
    "$STORAGE_CHOICE" =~ ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]] ||
     die "Expected an ext4 filesystem UUID, not a device name."
 if (( DRY_RUN )); then
-    note "Would require any existing watcher stopped/disabled, and a root-owned app checkout."
-    note "Would install ${PYTHON_PACKAGES[*]} ${PACKAGES[*]} (no automatic reboot)."
+    note "Would require any existing watcher and auto-deploy timer stopped/disabled."
+    note "Would install ${PACKAGES[*]} (no automatic reboot)."
     note "Would create pisobot and pisobot-build, mode-700 state/config; configure storage=$STORAGE_CHOICE without formatting."
     note "Would configure persistent journald, wait for time sync, and generate a host-local age identity if missing."
-    [[ -z "$RELEASE" ]] || note "Would point current at $APP and runtime-venv at $VENV."
-    note "Would create a Python $PYTHON_VERSION venv, install both requirements files using ARM64 wheels and check Pillow JPEG/PNG."
-    note "Would install the VPS unit plus Pi mount/import guards, migration kit and backup timer; leave BOTH disabled."
+    note "Would install the migration kit, the auto-deployer at $DEPLOYER and $DEPLOY_CONF (timer disabled)."
+    if (( BOOTSTRAP )); then
+        note "Would run deploy.py bootstrap --sha $RELEASE: releases/$RELEASE, its venv, the isolated suite, current and runtime-venv."
+    else
+        note "Would keep the deployed release $RELEASE (no rebuild)."
+    fi
+    note "Would check Pillow JPEG/PNG as pisobot, install the watcher with Pi mount/import guards and the backup timer; leave BOTH disabled."
     exit 0
 fi
 guard_maintenance
@@ -72,23 +81,19 @@ case "$(systemctl show pisobot-watch.service -p LoadState --value)" in
     loaded) guard_stopped disabled ;;
     *) die "Unexpected watcher unit load state; inspect it first." ;;
 esac
+for unit in autodeploy@pisobot.timer autodeploy@pisobot.service; do
+    if [[ "$(systemctl show "$unit" -p LoadState --value)" == loaded ]]; then
+        [[ "$(systemctl show "$unit" -p ActiveState --value)" == inactive &&
+           "$(systemctl show "$unit" -p UnitFileState --value)" != enabled ]] ||
+            die "Stop and disable $unit before provisioning."
+    fi
+done
+[[ ! -e /opt/pisobot/transaction.json ]] || die "Resolve the auto-deploy journal before provisioning."
 [[ ! -e "$STATE/.import-in-progress" && ! -e "$STATE/HANDED-OFF-TO-PI" ]] ||
     die "Resolve the incomplete import or fenced handoff before provisioning."
-[[ -f "$APP/requirements.txt" && -f "$APP/deploy/vps/pisobot-watch.service" && -d "$APP/tests" ]] ||
-    die "Install the source application commit at $APP first."
-"$PYTHON" "$KIT_DIR/state.py" secure-dir "$APP"
-[[ -z "$(find "$APP" \( ! -user root -o -perm /022 \) -print -quit)" ]] ||
-    die "The application checkout must be root-owned and not group/world writable."
-if [[ -n "$RELEASE" ]]; then
-    [[ "$(revision)" == "$RELEASE" ]] || die "Release HEAD does not match --release."
-    [[ -z "$(git -C "$APP" status --porcelain)" && ! -e "$APP/.env" && ! -L "$APP/.env" ]] ||
-        die "Release must be clean and must not contain .env."
-fi
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y "${PYTHON_PACKAGES[@]}" "${PACKAGES[@]}"
-if [[ "$PYTHON_VERSION" == 3.13 ]]; then
-    [[ -x /usr/lib/chromium/chromium ]] || die "Missing Debian Chromium executable at /usr/lib/chromium/chromium."
-fi
+DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}"
+[[ -x /usr/lib/chromium/chromium ]] || die "Missing Debian Chromium executable at /usr/lib/chromium/chromium."
 
 for account in pisobot pisobot-build; do
     if ! getent group "$account" >/dev/null; then
@@ -145,19 +150,38 @@ install -d -o pisobot -g pisobot -m 700 "$STATE"
 printf '%s\n' "$STORAGE_CHOICE" > /etc/pisobot/pi-storage
 chmod 600 /etc/pisobot/pi-storage
 
-(
-    umask 022
-    if [[ ! -e "$VENV" && ! -L "$VENV" ]]; then
-        "/usr/bin/python$PYTHON_VERSION" -m venv "$VENV"
-    fi
-    "$PYTHON" "$KIT_DIR/state.py" secure-dir "$VENV"
-    "$VENV/bin/python" -c "import sys; assert sys.version_info[:2] == tuple(map(int, '$PYTHON_VERSION'.split('.'))), 'Existing venv has the wrong Python version'"
-    "$VENV/bin/python" -m pip install --only-binary=:all: -r "$APP/requirements.txt" -r "$APP/requirements-extract.txt"
-    "$VENV/bin/python" -m pip check
-    "$VENV/bin/python" -c 'import anthropic'
-)
+install -d -m 755 /opt/pisobot/migration
+if [[ "$KIT_DIR" != /opt/pisobot/migration ]]; then
+    for file in common.bash state.py pi-provision.sh vps-export.sh pi-import.sh nightly-backup.sh backup-offbox.sh README.md cutover.md pi5-move.md pisobot-backup.service pisobot-backup.timer pisobot-vps-handoff.conf pisobot-watch-openrent.conf; do
+        install -m 644 "$KIT_DIR/$file" "/opt/pisobot/migration/$file"
+    done
+    install -m 755 "$KIT_DIR/backup-for-deploy.sh" /opt/pisobot/migration/backup-for-deploy.sh
+    install -d -m 755 /opt/pisobot/migration/autodeploy
+    for file in deploy.py ci_gate.py pisobot.conf autodeploy@.service autodeploy@.timer autodeploy-recover@.service pisobot-watch-autodeploy.conf README.md; do
+        install -m 644 "$KIT_DIR/autodeploy/$file" "/opt/pisobot/migration/autodeploy/$file"
+    done
+fi
+install -d -m 755 "$DEPLOYER" /etc/autodeploy
+install -m 644 "$KIT_DIR/autodeploy/deploy.py" "$KIT_DIR/autodeploy/ci_gate.py" "$DEPLOYER/"
+install -m 644 "$KIT_DIR/autodeploy/pisobot.conf" "$DEPLOY_CONF"
+install -m 644 "$KIT_DIR/autodeploy/autodeploy@.service" "$KIT_DIR/autodeploy/autodeploy@.timer" \
+    "$KIT_DIR/autodeploy/autodeploy-recover@.service" /etc/systemd/system/
+systemctl daemon-reload
+if (( BOOTSTRAP )); then
+    # The controller takes the maintenance lock itself: fetch, worktree, venv, isolated suite, pointers.
+    exec 9>&-
+    (umask 022; /usr/bin/python3 "$DEPLOYER/deploy.py" --config "$DEPLOY_CONF" bootstrap --sha "$RELEASE")
+    guard_maintenance
+fi
+[[ "$(readlink -- "$APP")" == "/opt/pisobot/releases/$RELEASE" && -L "$VENV" ]] ||
+    die "The deployer did not select release $RELEASE."
+[[ "$(git -c "safe.directory=$APP" -C "$APP" rev-parse HEAD)" == "$RELEASE" ]] || die "Release HEAD does not match."
+[[ -f "$APP/requirements.txt" && -f "$APP/deploy/vps/pisobot-watch.service" ]] ||
+    die "Release is not a PisoBot checkout."
+# The deployer already ran pip check and the isolated suite; never run the app venv as root.
 cd -- "$APP"
 runuser -u pisobot -- "$VENV/bin/python" - <<'PY'
+import anthropic  # noqa: F401
 from io import BytesIO
 from PIL import Image, features
 assert features.check("jpg") and features.check("zlib"), "Pillow JPEG/PNG support missing"
@@ -216,42 +240,19 @@ ConditionPathIsMountPoint=/var/lib/pisobot
 UNIT
 fi
 chmod 644 /etc/systemd/system/pisobot-watch.service.d/pi.conf
-if [[ "$PYTHON_VERSION" == 3.13 ]]; then
-    install -m 644 "$KIT_DIR/pisobot-watch-openrent.conf" /etc/systemd/system/pisobot-watch.service.d/openrent.conf
-fi
-if [[ -n "$RELEASE" ]]; then
-    link_release() {
-        if [[ -e "$1" || -L "$1" ]]; then
-            [[ -L "$1" && "$(readlink -- "$1")" == "$2" ]] || die "Refusing to replace existing $1."
-        else
-            ln -s -- "$2" "$1"
-        fi
-    }
-    link_release /opt/pisobot/current "$APP"
-    link_release /opt/pisobot/runtime-venv "$VENV"
-    install -m 644 /dev/stdin /etc/systemd/system/pisobot-watch.service.d/00-release-layout.conf <<'UNIT'
-[Service]
-WorkingDirectory=/opt/pisobot/current
-ExecStart=
-ExecStart=/opt/pisobot/runtime-venv/bin/python -m pisobot.watch
-UNIT
-    install -d -m 755 /etc/systemd/system/pisobot-backup.service.d
-    install -m 644 /dev/stdin /etc/systemd/system/pisobot-backup.service.d/00-release-layout.conf <<'UNIT'
+install -m 644 "$KIT_DIR/pisobot-watch-openrent.conf" /etc/systemd/system/pisobot-watch.service.d/openrent.conf
+# The deployer drop-in selects current/runtime-venv and runs boot recovery before the watcher.
+install -m 644 "$KIT_DIR/autodeploy/pisobot-watch-autodeploy.conf" /etc/systemd/system/pisobot-watch.service.d/autodeploy.conf
+install -d -m 755 /etc/systemd/system/pisobot-backup.service.d
+install -m 644 /dev/stdin /etc/systemd/system/pisobot-backup.service.d/00-release-layout.conf <<'UNIT'
 [Service]
 Environment=PISOBOT_APP_DIR=/opt/pisobot/current
 Environment=PISOBOT_VENV_DIR=/opt/pisobot/runtime-venv
 Environment=PISOBOT_PYTHON=/usr/bin/python3
 UNIT
-fi
-install -d -m 755 /opt/pisobot/migration
-if [[ "$KIT_DIR" != /opt/pisobot/migration ]]; then
-    for file in common.bash state.py pi-provision.sh vps-export.sh pi-import.sh nightly-backup.sh backup-offbox.sh README.md cutover.md pi5-move.md pisobot-backup.service pisobot-backup.timer pisobot-vps-handoff.conf pisobot-watch-openrent.conf; do
-        install -m 644 "$KIT_DIR/$file" "/opt/pisobot/migration/$file"
-    done
-    install -m 755 "$KIT_DIR/backup-for-deploy.sh" /opt/pisobot/migration/backup-for-deploy.sh
-fi
 install -m 644 "$KIT_DIR/pisobot-backup.service" "$KIT_DIR/pisobot-backup.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl disable pisobot-watch.service
 systemctl disable --now pisobot-backup.timer
-note "PROVISION OK: watcher and backup timer are disabled. Configuration/state will come from encrypted import."
+systemctl disable --now autodeploy@pisobot.timer
+note "PROVISION OK: release $RELEASE selected; watcher, backup and auto-deploy timers are disabled. Configuration/state will come from encrypted import."
