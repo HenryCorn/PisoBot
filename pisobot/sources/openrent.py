@@ -202,7 +202,7 @@ def search():
             except _MetadataMismatch as error:
                 if attempt:
                     raise
-                print(f"{error}; refreshing the search snapshot once (partial results discarded)",
+                print(f"{net.sanitize_error(error)}; refreshing the search snapshot once (partial results discarded)",
                       file=sys.stderr)
 
 

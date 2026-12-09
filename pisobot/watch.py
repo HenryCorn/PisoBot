@@ -55,7 +55,12 @@ class Watcher:
         """Share identical portal searches, then apply each person's criteria and delivery."""
         people = users.everyone()
         report_chat = str(chat_id) if chat_id is not None else people[0].chat_id
-        totals, errors = {"matches": 0, "complete": True, "people": {}, "degraded": 0}, []
+        totals, errors, stage_failures = {"matches": 0, "complete": True, "people": {}, "degraded": 0}, [], []
+
+        def add_stage(entry):
+            if entry and entry not in stage_failures:
+                stage_failures.append(entry)
+
         alert_budgets = {p.chat_id: pipeline.new_alert_budget() for p in people}
         with pipeline.locked(), waf.cycle():
             for params, group in users.search_groups(people):
@@ -66,8 +71,14 @@ class Watcher:
                     # their own refresh interval (RENT_REFRESH_MINUTES on the source).
                     if not hasattr(pipeline.SOURCES[source], "RENT_REFRESH_MINUTES"):
                         cache.put("rent_search", source, {})
+                source_errors = {}
                 with users.criteria(params):
-                    prefetched = pipeline.fetch_sources(self.sources, stop_event)
+                    prefetched = pipeline.fetch_sources(self.sources, stop_event, failure_details=source_errors)
+                for failed_source in prefetched[1]:
+                    detail = source_errors.get(failed_source)
+                    add_stage(f"fetch_sources[{failed_source}]: {detail}" if detail
+                              else f"fetch_sources[{failed_source}]")
+                    totals["complete"] = False
                 if not dry_run:
                     pipeline.archive_adverts(prefetched[0])     # no requests: just remembers what was fetched
                 for person in group:
@@ -81,32 +92,62 @@ class Watcher:
                     except InterruptedError:
                         raise
                     except Exception as ex:
-                        log.error("Rental cycle failed for %s (%s)", person.label, type(ex).__name__)
+                        stage = "alert_delivery" if hasattr(ex, "pisobot_delivery_result") else "person_cycle"
+                        who = person.label or person.chat_id or "owner"
+                        summary = net.sanitize_error(ex)
+                        log.error("Rental cycle failed for %s at %s (%s)", who, stage, summary)
+                        add_stage(f"{stage}[{who}]: {summary}")
                         errors.append(ex)
                         totals["complete"] = False
                         continue
+                    who = person.label or person.chat_id or "owner"
                     totals["people"][person.label] = result["matches"]
                     totals["matches"] += result["matches"]
                     totals["degraded"] += result.get("degraded", 0)
                     totals["complete"] = totals["complete"] and result["complete"]
+                    if not result["complete"]:
+                        for failed_source in result.get("failures") or ():
+                            detail = source_errors.get(failed_source)
+                            add_stage(f"fetch_sources[{failed_source}]: {detail}" if detail
+                                      else f"fetch_sources[{failed_source}]")
+                        if result.get("enrich_failures"):
+                            add_stage(f"enrichment[{who}]: {result['enrich_failures']} failed")
+                        elif not (result.get("failures") or ()):
+                            add_stage(f"person_cycle[{who}]")
             if not dry_run and sweep.enabled(self.sources):
                 # After the head poll has alerted: a short, resumable slice of the deep sweep
                 try:
                     res = sweep.step(self.sources, people, stop_event, self.verbose, alert_budgets=alert_budgets)
                     if res and not res.get("complete", True):
                         totals["complete"] = False
+                        for item in res.get("stages") or ():
+                            add_stage(item)
+                        if not res.get("stages"):
+                            for err in res.get("errors") or ():
+                                add_stage(f"sweep: {net.sanitize_error(err)}")
+                            if not res.get("errors"):
+                                add_stage("sweep")
                         if res.get("errors"):
                             errors.extend(res["errors"])
                 except InterruptedError:
                     raise
                 except Exception as ex:
-                    log.error("Deep sweep step failed (%s)", type(ex).__name__)
+                    summary = net.sanitize_error(ex)
+                    log.error("Deep sweep step failed (%s)", summary)
+                    add_stage(f"sweep_step: {summary}")
                     errors.append(ex)
                     totals["complete"] = False
         if errors:
+            try:
+                errors[0].pisobot_cycle_stages = list(stage_failures)
+            except AttributeError:
+                pass
             raise errors[0]
         if not totals["complete"]:
-            raise RuntimeError("Rental cycle incomplete: source or enrichment failures")
+            detail = "; ".join(stage_failures) if stage_failures else "source or enrichment failures"
+            err = RuntimeError(f"Rental cycle incomplete: {detail}")
+            err.pisobot_cycle_stages = list(stage_failures)
+            raise err
         if not dry_run:
             _put_meta("watch_last_success", dt.datetime.now(dt.timezone.utc).isoformat())
             # Loop/source liveness is separate from lookup health. A successful heartbeat
@@ -123,7 +164,7 @@ class Watcher:
                     response = net.session.get(healthcheck, timeout=10, verify=net.VERIFY)
                     response.raise_for_status()
                 except RequestException as ex:
-                    log.error("Healthcheck failed (%s)", type(ex).__name__)
+                    log.error("Healthcheck failed (%s)", net.sanitize_error(ex))
         return totals
 
     def _person_cycle(self, kind, prefetched, stop_event, dry_run, alert_budget=None):
@@ -172,14 +213,14 @@ class Watcher:
                                    f"({degraded} waiting across all active searches). Scans continue; failed lookups "
                                    "retry automatically with cooldowns capped at one hour. /status shows the backlog.")
             except Exception as ex:
-                log.error("Lookup degradation warning failed (%s)", type(ex).__name__)
+                log.error("Lookup degradation warning failed (%s)", net.sanitize_error(ex))
             else:
                 _put_meta("watch_lookup_warned", "1")
         elif not degraded and _meta("watch_lookup_warned") == "1":
             try:
                 telegram.send_text("✅ Advert lookups have recovered; the current retry backlog is clear.")
             except Exception as ex:
-                log.error("Lookup recovery warning failed (%s)", type(ex).__name__)
+                log.error("Lookup recovery warning failed (%s)", net.sanitize_error(ex))
             else:
                 _put_meta("watch_lookup_warned", "0")
 
@@ -191,7 +232,7 @@ class Watcher:
                 telegram.send_text(f"Rental watch has had {failures} consecutive incomplete cycles. "
                                    "It will keep retrying; check the VPS journal.")
             except Exception as ex:
-                log.error("Failure notification could not be delivered (%s)", type(ex).__name__)
+                log.error("Failure notification could not be delivered (%s)", net.sanitize_error(ex))
             else:
                 _put_meta("watch_warned", "1")
 
@@ -204,7 +245,7 @@ class Watcher:
                 if not stop_event.is_set():
                     raise RuntimeError("Telegram polling stopped unexpectedly")
             except Exception as ex:
-                log.error("Telegram polling stopped (%s)", type(ex).__name__)
+                log.error("Telegram polling stopped (%s)", net.sanitize_error(ex))
                 poll_errors.append(type(ex).__name__)
                 stop_event.set()
 
@@ -231,7 +272,12 @@ class Watcher:
                         raise
                     break
                 except Exception as ex:
-                    log.error("Rental cycle failed (%s)", type(ex).__name__)
+                    stages = getattr(ex, "pisobot_cycle_stages", None)
+                    if stages:
+                        log.error("Rental cycle failed (%s; stages: %s)",
+                                  type(ex).__name__, "; ".join(stages))
+                    else:
+                        log.error("Rental cycle failed (%s)", net.sanitize_error(ex))
                     self._failed()
                 else:
                     _put_meta("watch_failures", "0")
