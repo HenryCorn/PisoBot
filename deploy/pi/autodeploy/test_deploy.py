@@ -31,10 +31,14 @@ class FakeController(deploy.Controller):
         self.tests = []
         self.alerts = []
         self.healths = 0
+        self.phases = []
+        self.restarted = []
 
     def properties(self, service=None):
-        if service:
+        if service and "-build-" in service:
             return {"LoadState": "not-found"}
+        if service:
+            return {"LoadState": "loaded", "ActiveState": "active"}
         return {"ActiveState": "active" if self.active else "inactive",
                 "MainPID": "123" if self.active else "0", "NRestarts": "0",
                 "InvocationID": "abc", "UnitFileState": "enabled", "User": "daemon"}
@@ -52,6 +56,10 @@ class FakeController(deploy.Controller):
             self.backups += 1
             if self.failure == "backup":
                 raise deploy.DeployError("backup failed")
+            return ""
+        if list(map(str, args[:2])) == ["systemctl", "restart"]:
+            if self.failure == "dependent":
+                raise deploy.DeployError("restart failed")
             return ""
         return super().command(args, **kwargs)
 
@@ -71,13 +79,23 @@ class FakeController(deploy.Controller):
                 self.failure == "health" and self.selected()[0].name == self.head()):
             raise deploy.DeployError("health failed")
 
-    def sandbox(self, command, source, venv, sha, network=False):
-        self.tests.append((network, str(venv)))
-        if network:
-            (venv / "bin").mkdir(exist_ok=True)
-            (venv / "bin/python").symlink_to(sys.executable) if not (venv / "bin/python").exists() else None
+    def python_version(self):
+        return 3, 13, "aarch64"
+
+    def sandbox(self, command, source, sha, phase, writable=None, network=False, inputs=None,
+                writable_source=False):
+        self.tests.append((network, str(writable or command[0])))
+        self.phases.append((phase, writable, network, writable_source, inputs))
+        if writable is not None:
+            (writable / "bin").mkdir(exist_ok=True)
+            if not (writable / "bin/python").exists():
+                (writable / "bin/python").symlink_to(sys.executable)
         elif self.failure == "test":
             raise deploy.DeployError("test failed")
+
+    def restart_dependents(self, reason):
+        self.restarted.append(reason)
+        return super().restart_dependents(reason)
 
     def send_alert(self, message):
         self.alerts.append(message)
@@ -86,7 +104,9 @@ class FakeController(deploy.Controller):
         deploy.save_json(self.status, data)
 
 
-class TransactionTests(unittest.TestCase):
+class TransactionBase(unittest.TestCase):
+    extra = {}
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -109,29 +129,34 @@ class TransactionTests(unittest.TestCase):
             name="testapp", repository="example/app", repo_url=str(self.source),
             service="example.service", root=str(self.root), state_dir=str(self.base / "state"),
             env_file=str(self.base / "env"), build_user=pwd.getpwuid(os.getuid()).pw_name,
-            test_command=["{python}", "-m", "unittest"], backup_hook=["/fake/backup"],
-            min_free_bytes=0,
+            min_free_bytes=0, **({"test_command": ["{python}", "-m", "unittest"],
+                                  "backup_hook": ["/fake/backup"]} | self.extra),
         )
         self.secure = mock.patch.object(deploy, "secure")
         self.secure.start()
         self.addCleanup(self.secure.stop)
         self.ci = mock.patch.object(ci_gate, "passed", return_value=True)
-        self.ci.start()
+        self.gate = self.ci.start()
         self.addCleanup(self.ci.stop)
         self.controller = FakeController(self.config)
         self.controller.initialize()
         self.controller.migrate(self.source, self.root / "venv", self.old)
         self.new = self.commit()
 
-    def commit(self, requirements=None):
+    def commit(self, requirements=None, **files):
         with (self.source / "app.py").open("a") as handle:
             handle.write("change\n")
         if requirements is not None:
             (self.source / "requirements.txt").write_text(requirements)
-        git(self.source, "add", ".")
+        for name, text in files.items():
+            path = self.source / name.replace("_", ".")
+            path.unlink() if text is None else path.write_text(text)
+        git(self.source, "add", "-A")
         git(self.source, "commit", "-m", "candidate")
         return git(self.source, "rev-parse", "HEAD")
 
+
+class TransactionTests(TransactionBase):
     def test_success_reuses_venv_and_backs_up_only_when_stopped(self):
         self.controller.run()
         self.assertEqual(self.controller.selected()[0].name, self.new)
@@ -369,6 +394,291 @@ class HealthAndSafetyTests(unittest.TestCase):
                 mock.patch.object(deploy, "read_json", return_value={"pending_alert": "queued"}):
             self.assertEqual(deploy.main(["--config", "/fake/config", "run"]), 1)
             self.assertEqual(deploy.main(["--config", "/fake/config", "recover", "--boot"]), 0)
+
+
+PYPROJECT = """[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "app"
+version = "1"
+dependencies = ["httpx==0.28.1", "pydantic>=2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+"""
+
+
+class LayeredInstallTests(TransactionBase):
+    extra = {"install_mode": "lock-or-pyproject", "app_install": True, "pyproject_extras": ["test"],
+             "ci_gate": False, "backup_hook": None, "restart_after": ["dependent.service"]}
+
+    def setUp(self):
+        super().setUp()
+        self.new = self.commit(pyproject_toml=PYPROJECT, requirements_lock="httpx==0.28.1\n")
+
+    def deps(self):
+        return sorted(path.name for path in self.controller.venvs.iterdir() if path.name.startswith("deps-"))
+
+    def test_deps_venv_reused_until_inputs_change_and_app_gets_own_venv(self):
+        self.controller.run()
+        self.gate.assert_not_called()
+        self.assertEqual(self.controller.backups, 0)
+        selected = self.controller.selected()
+        self.assertEqual(selected, (self.controller.releases / self.new, self.controller.venvs / self.new))
+        meta = deploy.read_json(self.controller.meta / f"{self.new}.json")
+        self.assertEqual(pathlib.Path(meta["deps_venv"]).name, self.deps()[0])
+        phases = [(phase, network, source) for phase, _, network, source, _ in self.controller.phases]
+        self.assertEqual(phases, [("deps", True, False), ("install", False, True), ("test", False, False)])
+        inputs = self.controller.phases[0][4]
+        self.assertEqual(inputs, {"build.txt": "setuptools>=68\n"})
+        self.assertEqual(self.controller.restarted, [f"Deployed {self.new[:12]}"])
+
+        self.controller.phases.clear()
+        code_only = self.commit()
+        self.controller.run()
+        self.assertEqual([phase for phase, *_ in self.controller.phases], ["install", "test"])
+        self.assertEqual(self.controller.selected()[1], self.controller.venvs / code_only)
+        self.assertEqual(len(self.deps()), 1)
+
+        self.controller.phases.clear()
+        self.commit(requirements_lock="httpx==0.28.2\n")
+        self.controller.run()
+        self.assertEqual([phase for phase, *_ in self.controller.phases], ["deps", "install", "test"])
+        self.assertEqual(len(self.deps()), 2)
+        for version in ("3", "4", "5"):
+            self.commit(requirements_lock=f"httpx==0.28.{version}\n")
+            self.controller.run()
+        self.assertEqual(len(self.deps()), 3)
+        self.assertEqual(len(list(self.controller.releases.iterdir())), 3)
+
+    def test_pyproject_fallback_and_lock_validation(self):
+        self.commit(requirements_lock=None)
+        files, inputs, key = self.controller.dependency_inputs(self.source)
+        self.assertEqual(files, ["{inputs}/build.txt", "{inputs}/project.txt"])
+        self.assertEqual(inputs["project.txt"], "httpx==0.28.1\npydantic>=2\npytest>=8\n")
+        (self.source / "requirements.lock").write_text("httpx==1 \\\n    --hash=sha256:abc\n")
+        files, _, locked = self.controller.dependency_inputs(self.source)
+        self.assertEqual(files[0], "{source}/requirements.lock")
+        self.assertNotEqual(key, locked)
+        (self.source / "requirements.lock").write_text("--index-url https://example.invalid\nhttpx==1\n")
+        with self.assertRaises(deploy.DeployError):
+            self.controller.dependency_inputs(self.source)
+
+    def test_dependent_restart_failure_alerts_without_rollback(self):
+        self.controller.failure = "dependent"
+        self.controller.run()
+        self.assertEqual(self.controller.selected()[0].name, self.new)
+        self.assertTrue(self.controller.active)
+        self.assertIn("restarting dependent.service failed", self.controller.alerts[-1])
+        self.assertNotIn("failed_sha", deploy.read_json(self.controller.status))
+
+    def test_bootstrap_fresh_install_never_starts_service(self):
+        root = self.base / "fresh"
+        root.mkdir()
+        fresh = FakeController(dataclasses.replace(self.config, root=str(root)))
+        fresh.active = False
+        fresh.initialize()
+        with self.assertRaises(deploy.DeployError):
+            fresh.bootstrap(self.new)
+        (self.base / "state").mkdir()
+        with self.assertRaises(deploy.DeployError):
+            fresh.bootstrap("0" * 40)
+        self.assertFalse(fresh.current.exists())
+        fresh.bootstrap(self.new)
+        self.assertEqual(fresh.selected(), (fresh.releases / self.new, fresh.venvs / self.new))
+        self.assertFalse(fresh.active)
+        fresh.bootstrap(self.new)
+        fresh.active = True
+        with self.assertRaises(deploy.DeployError):
+            FakeController(fresh.c).bootstrap(self.new)
+
+
+class LogAndConfigTests(unittest.TestCase):
+    def controller(self, **changes):
+        values = dict(
+            name="example", repository="Owner/app", repo_url="https://github.com/Owner/app.git",
+            service="example.service", root="/opt/example", state_dir="/var/lib/example",
+            env_file="/etc/example/env", build_user="nobody", test_command=["{python}"])
+        values.update(changes)
+        config = deploy.Config(**values)
+        config.validate()
+        return deploy.Controller(config)
+
+    def test_log_is_truncated_bounded_and_ends_with_failure_summary(self):
+        controller = self.controller()
+        script = ("import sys\n"
+                  "for i in range(60000): print('ResourceWarning: unclosed noise line', i)\n"
+                  "print('FAIL: test_offset (tests.test_bot.Poll.test_offset)')\n"
+                  "print('AssertionError: 3 != 2')\nprint('Ran 648 tests in 30.0s')\n"
+                  "print('FAILED (failures=1)')\nsys.exit(1)\n")
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "sha-test.log"
+            log.write_text("stale previous run\n")
+            with self.assertRaises(deploy.DeployError) as caught:
+                controller.command([sys.executable, "-c", script], log=log, label="test abc")
+            message = str(caught.exception)
+            self.assertIn("test abc failed (exit 1)", message)
+            self.assertIn("FAIL: test_offset", message)
+            self.assertIn("FAILED (failures=1)", message)
+            self.assertNotIn("unclosed noise", message)
+            text = log.read_text()
+            self.assertNotIn("stale previous run", text)
+            self.assertLess(log.stat().st_size, deploy.LOG_HEAD_BYTES + deploy.LOG_TAIL_BYTES + 8192)
+            self.assertIn("bytes omitted", text)
+            self.assertTrue(text.rstrip().endswith("FAILED (failures=1)"))
+            with self.assertRaises(deploy.DeployError) as caught:
+                controller.command([sys.executable, "-c", "import time; print('start', flush=True); "
+                                    "time.sleep(30)"], log=log, timeout=1, label="test slow")
+            self.assertIn("test slow timed out after 1 s", str(caught.exception))
+
+    def test_repository_url_rules(self):
+        ssh = dict(repo_url="git@github.com:Owner/app.git", git_ssh_key="/etc/autodeploy/keys/app")
+        self.controller(**ssh)
+        self.controller(repo_url="ssh://git@github.com/Owner/app.git", git_ssh_key="/etc/autodeploy/keys/app")
+        for bad in (dict(repo_url="git@github.com:Owner/app.git"),
+                    dict(ssh, git_ssh_key="/home/user/.ssh/id_ed25519"),
+                    dict(ssh, git_known_hosts="/tmp/known_hosts"),
+                    dict(ssh, repo_url="git@evil.example:Owner/app.git"),
+                    dict(ssh, repo_url="https://github.com/Owner/app.git"),
+                    dict(ssh, git_ssh_key="/etc/autodeploy/keys/a;touch /tmp/x"),
+                    dict(health_type="http", health_url="http://192.168.1.2:8787/health"),
+                    dict(health_type="http", health_url="http://127.0.0.1:8787/health",
+                         health_token_file="/etc/example/env"),
+                    dict(restart_after=["example.service"]),
+                    dict(backup_hook=["/opt/example/releases/x/hook.sh"]),
+                    dict(install_mode="lock-or-pyproject")):
+            with self.subTest(bad=bad), self.assertRaises(deploy.DeployError):
+                self.controller(**bad)
+        fixture = dict(root="/opt/autodeploy-test/private", service="autodeploy-fake-private.service",
+                       state_dir="/opt/autodeploy-test/state", env_file="/opt/autodeploy-test/fake.env",
+                       maintenance_lock="/opt/autodeploy-test/lock", ci_gate=False,
+                       repo_url="ssh://git@localhost/opt/autodeploy-test/private.git",
+                       git_ssh_key="/opt/autodeploy-test/key", git_known_hosts="/opt/autodeploy-test/kh")
+        self.controller(**fixture)
+        with self.assertRaises(deploy.DeployError):
+            self.controller(**dict(fixture, repo_url="ssh://git@localhost/srv/private.git"))
+
+    def test_shipped_configs_validate_without_service_runtime_test_env(self):
+        directory = pathlib.Path(__file__).resolve().parent
+        for name in ("pisobot", "flightwatch"):
+            config = deploy.Config(**json.loads((directory / f"{name}.conf").read_text()))
+            config.validate()
+        # STORAGE=local in the sandbox changed import-time config and broke 3+ app tests.
+        self.assertNotIn("STORAGE", json.loads((directory / "pisobot.conf").read_text())["test_env"])
+
+    def test_ssh_git_environment_and_tolerant_ls_remote(self):
+        controller = self.controller(repo_url="git@github.com:Owner/app.git",
+                                     git_ssh_key="/etc/autodeploy/keys/app")
+        env = controller.git_env()
+        ssh = env["GIT_SSH_COMMAND"].split()
+        for option in ("IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "BatchMode=yes",
+                       "UserKnownHostsFile=/etc/autodeploy/known_hosts", "GlobalKnownHostsFile=/dev/null"):
+            self.assertIn(option, ssh)
+        self.assertEqual(ssh[ssh.index("-i") + 1], "/etc/autodeploy/keys/app")
+        self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file:ssh")
+        sha = "a" * 40
+        with mock.patch.object(controller, "command",
+                               return_value=f"Warning: noise\n{sha}\trefs/heads/main\n") as command:
+            self.assertEqual(controller.head(), sha)
+        self.assertEqual(command.call_args.kwargs["env"]["GIT_SSH_COMMAND"], env["GIT_SSH_COMMAND"])
+
+
+class HttpHealthTests(unittest.TestCase):
+    def setUp(self):
+        import http.server
+        import threading
+        state = self.state = {"body": {"ok": True, "blocked_until": None}, "paths": [], "auth": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                state["paths"].append(self.path)
+                state["auth"].append(self.headers.get("Authorization"))
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/health")
+                    self.end_headers()
+                    return
+                data = json.dumps(state["body"]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.env = pathlib.Path(self.temp.name) / "app.env"
+        self.env.write_text("FW_TELEGRAM_TOKEN=other-secret\nFW_API_TOKEN='health-secret'\n")
+        self.env.chmod(0o600)
+        secure = mock.patch.object(deploy, "secure")
+        secure.start()
+        self.addCleanup(secure.stop)
+
+    def controller(self, path="/health"):
+        return deploy.Controller(deploy.Config(
+            name="example", repository="Owner/app", repo_url="https://github.com/Owner/app.git",
+            service="example.service", root="/opt/example", state_dir="/var/lib/example",
+            env_file=str(self.env), build_user="nobody", test_command=["{python}"],
+            health_type="http", health_url=f"http://127.0.0.1:{self.server.server_port}{path}",
+            health_token_file=str(self.env), health_token_key="FW_API_TOKEN",
+            health_expect={"ok": True, "blocked_until": None}, health_stable_seconds=2, health_timeout=30))
+
+    def test_token_sent_directly_to_loopback_and_expectations_enforced(self):
+        controller = self.controller()
+        token = controller.health_token()
+        proxies = {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "no_proxy": ""}
+        with mock.patch.dict(os.environ, proxies):
+            self.assertEqual(controller.http_healthy(token), (True, "healthy"))
+            self.state["body"] = {"ok": True, "blocked_until": "2026-12-10T00:00:00Z"}
+            self.assertEqual(controller.http_healthy(token), (False, "blocked_until is not null"))
+            self.state["body"] = {"ok": 1, "blocked_until": None}
+            self.assertFalse(controller.http_healthy(token)[0])
+            self.state["body"] = {"ok": True}
+            self.assertFalse(controller.http_healthy(token)[0])
+        self.assertEqual(set(self.state["auth"]), {"Bearer health-secret"})
+        self.env.chmod(0o640)
+        with self.assertRaises(deploy.DeployError):
+            controller.health_token()
+
+    def test_redirects_are_not_followed_and_errors_hide_token(self):
+        controller = self.controller("/redirect")
+        healthy, reason = controller.http_healthy("health-secret")
+        self.assertEqual((healthy, reason), (False, "HTTP 302"))
+        self.assertEqual(self.state["paths"], ["/redirect"])
+        props = {"ActiveState": "active", "MainPID": "42", "InvocationID": "unique", "NRestarts": "2"}
+        with mock.patch.object(controller, "properties", return_value=props), \
+                mock.patch.object(controller, "command"), \
+                mock.patch.object(deploy.time, "sleep"), \
+                mock.patch.object(deploy.time, "monotonic", side_effect=[0] + list(range(0, 400))):
+            with self.assertRaises(deploy.DeployError) as caught:
+                controller.start_health()
+        self.assertIn("last: HTTP 302", str(caught.exception))
+        self.assertNotIn("health-secret", str(caught.exception))
+
+    def test_stable_health_with_unchanged_restart_counter(self):
+        controller = self.controller()
+        props = {"ActiveState": "active", "MainPID": "42", "InvocationID": "unique", "NRestarts": "2"}
+        with mock.patch.object(controller, "properties", return_value=props), \
+                mock.patch.object(controller, "command"), \
+                mock.patch.object(deploy.time, "sleep"), \
+                mock.patch.object(deploy.time, "monotonic", side_effect=range(0, 400)):
+            controller.start_health()
+        restarted = [props, props, dict(props, NRestarts="3")]
+        with mock.patch.object(controller, "properties", side_effect=restarted), \
+                mock.patch.object(controller, "command"), \
+                mock.patch.object(deploy.time, "sleep"), \
+                mock.patch.object(deploy.time, "monotonic", side_effect=range(0, 400)):
+            with self.assertRaises(deploy.DeployError):
+                controller.start_health()
 
 
 if __name__ == "__main__":

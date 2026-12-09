@@ -5,17 +5,22 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import hashlib
+import http.client
 import json
 import os
 import pathlib
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,20 +40,116 @@ BASE_ENV = {
     "PIP_DISABLE_PIP_VERSION_CHECK": "1",
 }
 BUILD_VENV = '''
+umask 022
 /usr/bin/python3 -m venv "$1"
 venv="$1"
 shift
 requirements=()
 for filename in "$@"; do requirements+=(-r "$filename"); done
 if (( ${#requirements[@]} )); then
-    "$venv/bin/python" -m pip install "${requirements[@]}"
+    "$venv/bin/python" -m pip install --no-input "${requirements[@]}"
 fi
 "$venv/bin/python" -m pip check
 '''
+# Per-release app venv layered on a shared, immutable dependency venv via a .pth file.
+APP_INSTALL = '''
+umask 022
+app="$1" deps="$2" source="$3"
+/usr/bin/python3 -m venv --without-pip "$app"
+purelib() { "$1/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))'; }
+printf '%s\\n' "$(purelib "$deps")" > "$(purelib "$app")/_autodeploy_deps.pth"
+"$app/bin/python" -m pip install --no-input --no-index --no-deps --force-reinstall \\
+    --no-build-isolation "$source"
+"$app/bin/python" -m pip check
+'''
+SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]+\Z")
+ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+UNIT = re.compile(r"[a-zA-Z0-9_.@-]+\.service\Z")
+DEPS = re.compile(r"deps-[0-9a-f]{64}\Z")
+FIXTURE = pathlib.Path("/opt/autodeploy-test")
+DEPS_PTH = "_autodeploy_deps.pth"
+COMPLETE = ".autodeploy-complete"
+LOG_HEAD_BYTES = 256 * 1024
+LOG_TAIL_BYTES = 1024 * 1024
+SUMMARY_LINES = 20
+SUMMARY = re.compile(
+    r"(?:FAIL|ERROR): |Ran \d+ tests? in |OK\b|FAILED\b|ERROR\b|E +\S|"
+    r"=+ .*\b(?:passed|failed|errors?)\b|\d+ (?:passed|failed|errors?)\b|"
+    r"\w+(?:Error|Exception): |Traceback|subprocess-exited")
+MISSING = object()
 
 
 class DeployError(Exception):
     pass
+
+
+def safe_path(value):
+    return (isinstance(value, str) and SAFE_PATH.fullmatch(value) is not None
+            and ".." not in pathlib.Path(value).parts)
+
+
+def summarize(text):
+    """Bounded failure digest: matching result lines, else the last lines, each truncated."""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    picked = [line for line in lines if SUMMARY.match(line.lstrip())]
+    if not picked:
+        picked = lines[-10:]
+    if len(picked) > SUMMARY_LINES:
+        picked = picked[:SUMMARY_LINES - 6] + ["..."] + picked[-5:]
+    return [line if len(line) <= 200 else line[:197] + "..." for line in picked]
+
+
+class BoundedLog:
+    """Keep the first and last bytes of a command's output so logs stay bounded and useful."""
+
+    def __init__(self, handle):
+        self.handle, self.written, self.omitted, self.tail = handle, 0, 0, bytearray()
+
+    def pump(self, stream):
+        for chunk in iter(lambda: stream.read(65536), b""):
+            room = max(0, LOG_HEAD_BYTES - self.written)
+            if room:
+                self.handle.write(chunk[:room])
+                self.written += min(room, len(chunk))
+                chunk = chunk[room:]
+            self.tail += chunk
+            if len(self.tail) > LOG_TAIL_BYTES:
+                self.omitted += len(self.tail) - LOG_TAIL_BYTES
+                del self.tail[:len(self.tail) - LOG_TAIL_BYTES]
+
+    def finish(self):
+        if self.omitted:
+            self.handle.write(f"\n[... {self.omitted} bytes omitted ...]\n".encode())
+        self.handle.write(self.tail)
+        self.handle.flush()
+
+    def text(self):
+        if self.omitted or self.written >= LOG_HEAD_BYTES:
+            return bytes(self.tail).decode(errors="replace")
+        self.handle.flush()
+        return pathlib.Path(self.handle.name).read_bytes().decode(errors="replace")
+
+
+def read_env_keys(path, keys):
+    """Parse only the named keys from a root-private KEY=value file; never return other values."""
+    secure(path)
+    if pathlib.Path(path).stat().st_mode & 0o077:
+        raise DeployError("Secret environment file must be root-private (0600)")
+    values = {}
+    for line in pathlib.Path(path).read_text().splitlines():
+        key, separator, value = line.strip().removeprefix("export ").partition("=")
+        if separator and key.strip() in keys:
+            values[key.strip()] = " ".join(shlex.split(value, comments=True))
+    return values
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# No proxies (environment proxies would see the bearer token) and no redirects.
+HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def secure(path, directory=False):
@@ -155,15 +256,37 @@ class Config:
     env_file: str
     build_user: str
     test_command: list
-    backup_hook: list
+    backup_hook: list = None
     branch: str = "main"
+    ci_gate: bool = True
+    ci_workflow: str = "tests.yml"
+    ci_job: str = "unittest"
+    git_ssh_key: str = ""
+    git_known_hosts: str = "/etc/autodeploy/known_hosts"
+    install_mode: str = "requirements"
     requirements: list = dataclasses.field(default_factory=lambda: ["requirements.txt"])
+    lock_file: str = "requirements.lock"
+    pyproject_extras: list = dataclasses.field(default_factory=list)
+    app_install: bool = False
+    python_min: str = ""
     state_env: str = "STATE_DIR"
     test_env: dict = dataclasses.field(default_factory=dict)
+    health_type: str = "journal"
     health_message: str = "healthy"
     health_failure: str = "listener failed"
+    health_url: str = ""
+    health_token_file: str = ""
+    health_token_key: str = ""
+    health_expect: dict = dataclasses.field(default_factory=dict)
+    health_stable_seconds: int = 2
     health_timeout: int = 1800
     command_timeout: int = 1800
+    test_timeout: int = 0
+    build_timeout: int = 0
+    restart_after: list = dataclasses.field(default_factory=list)
+    alert_env_file: str = ""
+    alert_token_key: str = "TELEGRAM_BOT_TOKEN"
+    alert_chat_key: str = "TELEGRAM_CHAT_ID"
     maintenance_lock: str = "/run/lock/pisobot-maintenance.lock"
     storage_marker: str = ""
     min_free_bytes: int = 1073741824
@@ -178,51 +301,113 @@ class Config:
         config.validate()
         return config
 
+    def fixture(self):
+        """Rehearsal fixtures may use local repos, but only fully fenced below /opt/autodeploy-test."""
+        root = pathlib.Path(self.root)
+        return (root.is_relative_to(FIXTURE) and root != FIXTURE
+                and self.service.startswith("autodeploy-fake-")
+                and all(pathlib.Path(value).is_relative_to(FIXTURE)
+                        for value in (self.state_dir, self.env_file, self.maintenance_lock)))
+
     def validate(self):
         if (not re.fullmatch(r"[a-z][a-z0-9-]*", self.name)
-                or not re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", self.service)
-                or not ci_gate.REPOSITORY.fullmatch(self.repository)):
+                or not isinstance(self.service, str) or not UNIT.fullmatch(self.service)
+                or not isinstance(self.repository, str) or not ci_gate.REPOSITORY.fullmatch(self.repository)):
             raise DeployError("Invalid app, repository or service name")
         if (not ci_gate.BRANCH.fullmatch(self.branch) or ".." in self.branch
                 or self.branch.endswith((".", "/"))):
             raise DeployError("Invalid branch")
         for value in (self.root, self.state_dir, self.env_file, self.maintenance_lock):
-            if (not isinstance(value, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
-                    or ".." in pathlib.Path(value).parts):
+            if not safe_path(value):
                 raise DeployError("Configuration paths must be absolute")
         root = pathlib.Path(self.root)
         if root.parent == pathlib.Path("/") or not self.root.startswith("/opt/"):
             raise DeployError("App root must be below /opt")
-        if self.repo_url != f"https://github.com/{self.repository}.git":
-            fixture = pathlib.Path("/opt/autodeploy-test")
-            if (not root.is_relative_to(fixture) or root == fixture
-                    or not self.service.startswith("autodeploy-fake-")
-                    or not pathlib.Path(self.repo_url).is_relative_to(fixture)
-                    or not pathlib.Path(self.state_dir).is_relative_to(fixture)
-                    or not pathlib.Path(self.env_file).is_relative_to(fixture)
-                    or not pathlib.Path(self.maintenance_lock).is_relative_to(fixture)):
-                raise DeployError("Only public GitHub HTTPS repos (or fenced fake fixtures) are allowed")
+        fixture = self.fixture()
+        if not isinstance(self.repo_url, str) or not isinstance(self.git_ssh_key, str):
+            raise DeployError("Invalid repository URL")
+        if self.git_ssh_key:
+            allowed = self.repo_url in (f"git@github.com:{self.repository}.git",
+                                        f"ssh://git@github.com/{self.repository}.git")
+            local = re.fullmatch(r"ssh://[a-z_][a-z0-9_-]*@localhost(/[A-Za-z0-9_./-]+)", self.repo_url)
+            if not allowed and not (fixture and local and safe_path(local[1])
+                                    and pathlib.Path(local[1]).is_relative_to(FIXTURE)):
+                raise DeployError("SSH deploy keys are only for GitHub SSH URLs (or fenced fixtures)")
+            for value in (self.git_ssh_key, self.git_known_hosts):
+                if not safe_path(value) or not (pathlib.Path(value).is_relative_to("/etc/autodeploy")
+                                                or (fixture and pathlib.Path(value).is_relative_to(FIXTURE))):
+                    raise DeployError("Deploy key and known_hosts must be root-owned under /etc/autodeploy")
+        elif self.repo_url != f"https://github.com/{self.repository}.git":
+            if not fixture or not safe_path(self.repo_url) or not pathlib.Path(self.repo_url).is_relative_to(FIXTURE):
+                raise DeployError("Only GitHub HTTPS/SSH repos (or fenced fake fixtures) are allowed")
+        if (not isinstance(self.ci_gate, bool)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", str(self.ci_workflow))
+                or not re.fullmatch(r"[A-Za-z0-9 _.()/-]+", str(self.ci_job))):
+            raise DeployError("Invalid CI gate settings")
         if pathlib.Path(self.state_dir).is_relative_to(root / "releases"):
             raise DeployError("State must be outside releases")
-        for command in (self.test_command, self.backup_hook):
-            if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
-                raise DeployError("Commands must be nonempty argument arrays")
-        if not self.backup_hook[0].startswith("/"):
-            raise DeployError("Backup hook must be an installed absolute path")
-        if pathlib.Path(self.backup_hook[0]).is_relative_to(root / "releases"):
-            raise DeployError("Never execute a candidate backup hook as root")
+        if self.backup_hook in (None, []):
+            self.backup_hook = []
+        elif (not isinstance(self.backup_hook, list)
+              or not all(isinstance(arg, str) and arg for arg in self.backup_hook)
+              or not self.backup_hook[0].startswith("/")):
+            raise DeployError("Backup hook must be null or an installed absolute argument array")
+        elif any(pathlib.Path(self.backup_hook[0]).is_relative_to(root / name)
+                 for name in ("releases", "current", "venvs", "runtime-venv", "scratch", "cache.git")):
+            raise DeployError("Never execute candidate code as root")
+        if (not isinstance(self.test_command, list) or not self.test_command
+                or not all(isinstance(arg, str) for arg in self.test_command)):
+            raise DeployError("Commands must be nonempty argument arrays")
+        if (self.install_mode not in ("requirements", "lock-or-pyproject")
+                or not isinstance(self.app_install, bool)
+                or (self.install_mode == "lock-or-pyproject" and not self.app_install)):
+            raise DeployError("Invalid install mode (lock-or-pyproject requires app_install)")
         if (not isinstance(self.requirements, list)
-                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+\.txt", name) for name in self.requirements)):
+                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+\.txt", str(name)) for name in self.requirements)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", str(self.lock_file))
+                or not isinstance(self.pyproject_extras, list)
+                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", str(name)) for name in self.pyproject_extras)):
             raise DeployError("Invalid requirements filenames")
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", self.state_env):
+        if not re.fullmatch(r"(\d+\.\d+)?", str(self.python_min)):
+            raise DeployError("Invalid minimum Python version")
+        if not ENV_KEY.fullmatch(self.state_env):
             raise DeployError("Invalid isolated state environment key")
         if (not isinstance(self.test_env, dict)
-                or any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or not isinstance(value, str)
+                or any(not ENV_KEY.fullmatch(key) or not isinstance(value, str)
                        for key, value in self.test_env.items())
                 or set(self.test_env) & (set(BASE_ENV) | {"HOME", "TMPDIR", self.state_env})):
             raise DeployError("Invalid isolated test environment")
-        if not self.health_message or self.health_timeout < 3 or self.command_timeout < 1:
+        if self.health_type == "journal":
+            if not self.health_message:
+                raise DeployError("Journal health needs a health message")
+        elif self.health_type == "http":
+            if not re.fullmatch(r"http://(127\.0\.0\.1|\[::1\]|localhost)(:\d{1,5})?/[A-Za-z0-9_./?=&-]*",
+                                str(self.health_url)):
+                raise DeployError("HTTP health must be a loopback http:// URL")
+            if bool(self.health_token_file) != bool(self.health_token_key) or (
+                    self.health_token_file and (not safe_path(self.health_token_file)
+                                                or not ENV_KEY.fullmatch(self.health_token_key))):
+                raise DeployError("Health token needs both a root-private file and one key")
+            if not isinstance(self.health_expect, dict) or not all(
+                    isinstance(key, str) and (value is None or isinstance(value, (bool, int, str)))
+                    for key, value in self.health_expect.items()):
+                raise DeployError("Health expectations must map keys to JSON scalars")
+        else:
+            raise DeployError("Health type must be journal or http")
+        for value in (self.health_stable_seconds, self.health_timeout, self.command_timeout,
+                      self.test_timeout, self.build_timeout):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise DeployError("Timeouts must be non-negative integers")
+        if self.health_timeout < 3 or self.command_timeout < 1 or self.health_stable_seconds >= self.health_timeout:
             raise DeployError("Invalid health or command timeout")
+        if (not isinstance(self.restart_after, list)
+                or not all(isinstance(unit, str) and UNIT.fullmatch(unit) and unit != self.service
+                           for unit in self.restart_after)):
+            raise DeployError("restart_after must list other .service units")
+        if ((self.alert_env_file and not safe_path(self.alert_env_file))
+                or not ENV_KEY.fullmatch(str(self.alert_token_key))
+                or not ENV_KEY.fullmatch(str(self.alert_chat_key))):
+            raise DeployError("Invalid alert settings")
 
 
 class Controller:
@@ -244,23 +429,72 @@ class Controller:
     def log(self, message):
         print(f"{self.c.name}: {message}", flush=True)
 
-    def command(self, args, cwd=None, env=None, timeout=None, log=None):
+    def command(self, args, cwd=None, env=None, timeout=None, log=None, label=None):
+        timeout = timeout or self.c.command_timeout
+        args = [str(arg) for arg in args]
+        label = label or args[0]
+        if log:
+            return self.logged(args, cwd, BASE_ENV | (env or {}), timeout, log, label)
         try:
-            with contextlib.ExitStack() as stack:
-                output = stack.enter_context(open(log, "a")) if log else subprocess.PIPE
-                result = subprocess.run(
-                    [str(arg) for arg in args], cwd=cwd, env=BASE_ENV | (env or {}),
-                    timeout=timeout or self.c.command_timeout, check=True, text=True,
-                    stdout=output, stderr=subprocess.STDOUT,
-                )
+            result = subprocess.run(
+                args, cwd=cwd, env=BASE_ENV | (env or {}), timeout=timeout, check=True, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
             return result.stdout or ""
+        except subprocess.TimeoutExpired as exc:
+            raise DeployError(f"{label} timed out after {timeout} s") from exc
         except (OSError, subprocess.SubprocessError) as exc:
-            raise DeployError(f"Command failed: {args[0]} ({type(exc).__name__})"
-                              + (f"; see {log}" if log else "")) from exc
+            raise DeployError(f"Command failed: {label} ({type(exc).__name__})") from exc
+
+    def logged(self, args, cwd, env, timeout, log, label):
+        """Run with a truncated-per-run, size-bounded log that ends in a filtered summary."""
+        started, timed_out, code = time.monotonic(), False, None
+        with open(log, "wb") as handle:
+            writer = BoundedLog(handle)
+            try:
+                process = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                raise DeployError(f"Command failed: {label} ({type(exc).__name__})") from exc
+            reader = threading.Thread(target=writer.pump, args=(process.stdout,), daemon=True)
+            reader.start()
+            try:
+                code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                process.kill()
+                process.wait()
+            reader.join(30)
+            if not reader.is_alive():
+                process.stdout.close()
+            elapsed = time.monotonic() - started
+            # A sandbox stopped by RuntimeMaxSec exits non-zero just before our own deadline.
+            timed_out = timed_out or (code != 0 and elapsed >= timeout - 35)
+            writer.finish()
+            summary = summarize(writer.text())
+            outcome = (f"timed out after {timeout} s" if timed_out
+                       else "succeeded" if code == 0 else f"failed (exit {code})")
+            handle.write((f"\n==== AUTODEPLOY {label} {outcome} in {elapsed:.0f} s ====\n"
+                          + "\n".join(summary) + "\n").encode())
+        if code != 0 or timed_out:
+            raise DeployError(f"{label} {outcome}; log {log}\n" + "\n".join(summary))
+        return ""
+
+    def git_env(self):
+        protocols = "file:ssh" if self.c.git_ssh_key else "file:https"
+        env = {"GIT_ALLOW_PROTOCOL": protocols}
+        if self.c.git_ssh_key:
+            # Paths are validated to a shell-safe character set; the key itself is never read here.
+            env["GIT_SSH_COMMAND"] = (
+                f"/usr/bin/ssh -F /dev/null -i {self.c.git_ssh_key} -o IdentitiesOnly=yes "
+                f"-o IdentityAgent=none -o UserKnownHostsFile={self.c.git_known_hosts} "
+                "-o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes "
+                "-o ConnectTimeout=20 -o LogLevel=ERROR")
+        return env
 
     def git(self, *args, timeout=None):
         return self.command(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsync=all",
-                             "-c", "core.fsmonitor=false", *args], timeout=timeout)
+                             "-c", "core.fsmonitor=false", *args], timeout=timeout, env=self.git_env())
 
     def initialize(self):
         secure(self.root, directory=True)
@@ -268,13 +502,19 @@ class Controller:
             directory.mkdir(mode=0o755, exist_ok=True)
             secure(directory, directory=True)
         os.chmod(self.logs, 0o700)
+        if self.c.git_ssh_key:
+            secure(self.c.git_ssh_key)
+            secure(self.c.git_known_hosts)
+            if pathlib.Path(self.c.git_ssh_key).stat().st_mode & 0o077:
+                raise DeployError("Deploy key must be root-private (0600)")
         if not self.cache.exists():
             self.git("init", "--bare", self.cache)
             self.git("--git-dir", self.cache, "remote", "add", "origin", self.c.repo_url)
         secure(self.cache, directory=True)
         if self.git("--git-dir", self.cache, "remote", "get-url", "origin").strip() != self.c.repo_url:
             raise DeployError("Cache origin does not match configuration")
-        secure(self.c.backup_hook[0])
+        if self.c.backup_hook:
+            secure(self.c.backup_hook[0])
         self.finish_build()
 
     @contextlib.contextmanager
@@ -309,11 +549,28 @@ class Controller:
         secure(path, directory=True)
         if not (path / "bin/python").is_file():
             raise DeployError("Venv Python is missing")
+        for pth in path.glob(f"lib/python3*/site-packages/{DEPS_PTH}"):
+            secure(pth)
+            deps = pathlib.Path(pth.read_text().strip())
+            layer = next((parent for parent in (deps, *deps.parents) if parent.parent == self.venvs), None)
+            if layer is None or not DEPS.fullmatch(layer.name):
+                raise DeployError("Layered venv points outside dependency venvs")
+            self.deps_venv_ok(layer)
+        return path
+
+    def deps_venv_ok(self, path):
+        path = pathlib.Path(path)
+        if path.parent != self.venvs or not DEPS.fullmatch(path.name):
+            raise DeployError("Invalid dependency venv path")
+        secure(path, directory=True)
+        secure(path / COMPLETE)
+        if (path / COMPLETE).read_text().strip() != path.name.removeprefix("deps-"):
+            raise DeployError("Dependency venv was not completed")
         return path
 
     def selected(self):
         if not self.current.is_symlink() or not self.runtime_venv.is_symlink():
-            raise DeployError("Run the one-time migration before deployment")
+            raise DeployError("Run the one-time migration or bootstrap before deployment")
         target = pathlib.Path(os.readlink(self.current))
         if target.parent != self.releases:
             raise DeployError("Current pointer is outside releases")
@@ -321,17 +578,29 @@ class Controller:
 
     def head(self):
         result = self.git("ls-remote", "--heads", "--", self.c.repo_url,
-                          "refs/heads/" + self.c.branch, timeout=20)
-        fields = result.strip().split("\t")
-        if (len(fields) != 2 or not ci_gate.SHA.fullmatch(fields[0])
-                or fields[1] != "refs/heads/" + self.c.branch):
+                          "refs/heads/" + self.c.branch, timeout=45)
+        lines = [line.split("\t") for line in result.splitlines() if "\t" in line]
+        if (len(lines) != 1 or len(lines[0]) != 2 or not ci_gate.SHA.fullmatch(lines[0][0])
+                or lines[0][1] != "refs/heads/" + self.c.branch):
             raise ci_gate.GateError("Branch did not resolve to one SHA")
-        return fields[0]
+        return lines[0][0]
 
     def properties(self, service=None):
-        result = self.command(["systemctl", "show", service or self.c.service,
-                               "-p", "LoadState,ActiveState,MainPID,NRestarts,InvocationID,UnitFileState,User"])
+        result = self.command(["systemctl", "show", service or self.c.service, "-p",
+                               "LoadState,ActiveState,MainPID,NRestarts,InvocationID,UnitFileState,User,KillMode"])
         return dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+
+    def python_version(self):
+        output = self.command(["/usr/bin/python3", "-c",
+                               "import platform, sys; print(*sys.version_info[:2], platform.machine())"])
+        major, minor, machine = output.split()
+        return int(major), int(minor), machine
+
+    def check_python(self):
+        if self.c.python_min:
+            required = tuple(int(part) for part in self.c.python_min.split("."))
+            if self.python_version()[:2] < required:
+                raise DeployError(f"/usr/bin/python3 is older than required {self.c.python_min}")
 
     def preflight(self):
         state = pathlib.Path(self.c.state_dir)
@@ -349,10 +618,13 @@ class Controller:
                     raise DeployError("Expected state storage is not mounted")
         if shutil.disk_usage(self.root).free < self.c.min_free_bytes:
             raise DeployError("Insufficient free release space")
+        self.check_python()
         props = self.properties()
         if (props.get("ActiveState") != "active" or props.get("MainPID") in (None, "0")
                 or props.get("UnitFileState") != "enabled"):
             raise DeployError("Watcher must already be active and enabled")
+        if props.get("KillMode") not in ("control-group", "mixed"):
+            raise DeployError("Service KillMode must stop every process before a new start")
         builder = pwd.getpwnam(self.c.build_user)
         service_user = props.get("User") or "root"
         service_uid = (int(service_user) if service_user.isdigit()
@@ -368,66 +640,144 @@ class Controller:
 
     def start_health(self):
         since = int(time.time())
+        token = self.health_token()
         self.command(["systemctl", "start", self.c.service], timeout=60)
         baseline = self.properties()
         pid, invocation = baseline.get("MainPID"), baseline.get("InvocationID")
+        restarts = baseline.get("NRestarts")
         if (baseline.get("ActiveState") != "active" or not pid or pid == "0"
-                or not invocation or baseline.get("NRestarts") != "0"):
+                or not invocation or not restarts):
             raise DeployError("Service did not start cleanly")
-        deadline, healthy_since = time.monotonic() + self.c.health_timeout, None
+        deadline, healthy_since, last = time.monotonic() + self.c.health_timeout, None, "no response"
         while time.monotonic() < deadline:
             props = self.properties()
             if (props.get("ActiveState") != "active" or props.get("MainPID") != pid
-                    or props.get("InvocationID") != invocation or props.get("NRestarts") != "0"):
+                    or props.get("InvocationID") != invocation or props.get("NRestarts") != restarts):
                 raise DeployError("Service exited or restarted during health check")
-            output = self.command([
-                "journalctl", "--no-pager", "--output=json", "--unit", self.c.service,
-                f"--since=@{since}", f"_SYSTEMD_INVOCATION_ID={invocation}", f"_PID={pid}",
-            ], timeout=20)
-            try:
-                messages = [json.loads(line).get("MESSAGE", "") for line in output.splitlines()]
-            except ValueError as exc:
-                raise DeployError("Cannot parse health journal") from exc
-            if any(self.c.health_failure and self.c.health_failure in message
-                   for message in messages if isinstance(message, str)):
-                raise DeployError("Service listener reported failure")
-            if any(self.c.health_message in message for message in messages if isinstance(message, str)):
+            if self.c.health_type == "http":
+                healthy, last = self.http_healthy(token)
+            else:
+                healthy = self.journal_healthy(since, pid, invocation)
+            if healthy:
                 healthy_since = healthy_since or time.monotonic()
-                if time.monotonic() - healthy_since >= 2:
+                if time.monotonic() - healthy_since >= self.c.health_stable_seconds:
                     return
+            else:
+                healthy_since = None
             time.sleep(1)
+        if self.c.health_type == "http":
+            raise DeployError(f"No stable healthy HTTP response before timeout (last: {last})")
         raise DeployError("No fresh healthy cycle before timeout (portal outages can cause this)")
 
-    def sandbox(self, command, source, venv, sha, network=False):
+    def journal_healthy(self, since, pid, invocation):
+        output = self.command([
+            "journalctl", "--no-pager", "--output=json", "--unit", self.c.service,
+            f"--since=@{since}", f"_SYSTEMD_INVOCATION_ID={invocation}", f"_PID={pid}",
+        ], timeout=20)
+        try:
+            messages = [json.loads(line).get("MESSAGE", "") for line in output.splitlines()]
+        except ValueError as exc:
+            raise DeployError("Cannot parse health journal") from exc
+        messages = [message for message in messages if isinstance(message, str)]
+        if self.c.health_failure and any(self.c.health_failure in message for message in messages):
+            raise DeployError("Service listener reported failure")
+        return any(self.c.health_message in message for message in messages)
+
+    def health_token(self):
+        if self.c.health_type != "http" or not self.c.health_token_file:
+            return None
+        token = read_env_keys(self.c.health_token_file, {self.c.health_token_key}).get(self.c.health_token_key)
+        if not token or not re.fullmatch(r"[\x21-\x7e]+", token):
+            raise DeployError(f"Health token {self.c.health_token_key} is missing or malformed")
+        return token
+
+    def http_get(self, token):
+        headers = {"Accept": "application/json", "User-Agent": "autodeploy-health"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(self.c.health_url, headers=headers)
+        with HTTP_OPENER.open(request, timeout=5) as response:
+            return response.status, response.read(65536)
+
+    def http_healthy(self, token):
+        """Return (healthy, reason); reasons never contain the token or exception text."""
+        try:
+            status, body = self.http_get(token)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return False, f"HTTP {exc.code}"
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            return False, type(exc).__name__
+        if status != 200:
+            return False, f"HTTP {status}"
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return False, "invalid JSON"
+        if not isinstance(data, dict):
+            return False, "non-object JSON"
+        for key, expected in self.c.health_expect.items():
+            value = data.get(key, MISSING)
+            if value is MISSING or value != expected or type(value) is not type(expected):
+                return False, f"{key} is not {json.dumps(expected)}"
+        return True, "healthy"
+
+    def timeout_for(self, phase):
+        value = self.c.test_timeout if phase == "test" else self.c.build_timeout
+        return value or self.c.command_timeout
+
+    def sandbox(self, command, source, sha, phase, writable=None, network=False, inputs=None,
+                writable_source=False):
         builder = pwd.getpwnam(self.c.build_user)
         scratch = pathlib.Path(tempfile.mkdtemp(dir=self.root / "scratch"))
         unit = f"{self.c.name}-build-{uuid.uuid4().hex}.service"
-        if network and (venv.parent != self.venvs or not ci_gate.SHA.fullmatch(venv.name)):
-            raise DeployError("Only a new permanent venv may be build-writable")
+        if writable is not None:
+            writable = pathlib.Path(writable)
+            if (writable.parent != self.venvs or writable.is_symlink()
+                    or not (ci_gate.SHA.fullmatch(writable.name) or DEPS.fullmatch(writable.name))):
+                raise DeployError("Only a new permanent venv may be build-writable")
+        if network and writable is None:
+            raise DeployError("Network is only for building a new venv")
         save_json(self.build_session, {
-            "unit": unit, "scratch": str(scratch), "venv": str(venv) if network else None,
+            "unit": unit, "scratch": str(scratch), "venv": str(writable) if writable else None,
         })
+        timeout = self.timeout_for(phase)
         try:
-            if network:
-                set_owner(venv, builder.pw_uid, builder.pw_gid)
+            if writable is not None:
+                set_owner(writable, builder.pw_uid, builder.pw_gid)
             shutil.copytree(source, scratch / "source", symlinks=True)
+            if inputs:
+                (scratch / "inputs").mkdir()
+                for name, text in inputs.items():
+                    (scratch / "inputs" / name).write_text(text)
+            # Candidate code gets a root-owned, read-only source copy; only these paths are writable.
+            set_owner(scratch, 0, 0)
+            writable_paths = []
             for name in ("home", "state", "tmp"):
-                (scratch / name).mkdir()
-            set_owner(scratch, builder.pw_uid, builder.pw_gid)
-            os.chmod(scratch, 0o700)
+                (scratch / name).mkdir(mode=0o700)
+                os.chown(scratch / name, builder.pw_uid, builder.pw_gid)
+                writable_paths.append(scratch / name)
+            if writable_source:
+                # setuptools writes build/ and *.egg-info into the tree it installs from.
+                set_owner(scratch / "source", builder.pw_uid, builder.pw_gid)
+                writable_paths.append(scratch / "source")
+            if writable is not None:
+                writable_paths.append(writable)
             environment = BASE_ENV | self.c.test_env | {
                 "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"),
                 self.c.state_env: str(scratch / "state"),
             }
             options = [
-                f"User={self.c.build_user}", f"Group={builder.pw_gid}",
+                f"User={self.c.build_user}", f"Group={builder.pw_gid}", "UMask=0022",
                 f"WorkingDirectory={scratch / 'source'}", "NoNewPrivileges=yes",
                 "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
                 "PrivateDevices=yes", "ProtectKernelTunables=yes", "ProtectControlGroups=yes",
                 "RestrictSUIDSGID=yes", "KillMode=control-group", "TasksMax=128",
-                "MemoryMax=1200M", f"RuntimeMaxSec={self.c.command_timeout}",
-                f"ReadWritePaths={scratch}" + (f" {venv}" if network else ""),
-                f"InaccessiblePaths=-{self.c.state_dir} -{self.c.env_file}",
+                "MemoryMax=1200M", f"RuntimeMaxSec={timeout}",
+                "ReadWritePaths=" + " ".join(str(path) for path in writable_paths),
+                f"InaccessiblePaths=-{self.c.state_dir} -{self.c.env_file}"
+                + "".join(f" -{path}" for path in (self.c.health_token_file, self.c.alert_env_file,
+                                                   self.c.git_ssh_key) if path),
             ]
             if not network:
                 options.append("PrivateNetwork=yes")
@@ -436,8 +786,10 @@ class Controller:
             for option in options:
                 args.extend(["--property", option])
             args.extend(["/usr/bin/env", "-i", *[f"{key}={value}" for key, value in environment.items()]])
-            args.extend(str(arg).replace("{source}", str(scratch / "source")) for arg in command)
-            self.command(args, timeout=self.c.command_timeout + 30, log=self.logs / f"{sha}.log")
+            args.extend(str(arg).replace("{source}", str(scratch / "source"))
+                        .replace("{inputs}", str(scratch / "inputs")) for arg in command)
+            self.command(args, timeout=timeout + 30, log=self.logs / f"{sha}-{phase}.log",
+                         label=f"{phase} {sha[:12]}")
         finally:
             self.finish_build()
 
@@ -459,7 +811,8 @@ class Controller:
                 raise DeployError("Build process did not stop; refusing artifact promotion")
         if data["venv"]:
             venv = pathlib.Path(data["venv"])
-            if venv.parent != self.venvs or not ci_gate.SHA.fullmatch(venv.name) or venv.is_symlink():
+            if (venv.parent != self.venvs or venv.is_symlink()
+                    or not (ci_gate.SHA.fullmatch(venv.name) or DEPS.fullmatch(venv.name))):
                 raise DeployError("Invalid interrupted venv")
             if venv.exists():
                 set_owner(venv, 0, 0)
@@ -477,38 +830,161 @@ class Controller:
                 return False
         return True
 
-    def prepare(self, sha, previous, previous_venv):
+    def pyproject(self, target):
+        path = target / "pyproject.toml"
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            return tomllib.loads(path.read_text())
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+            raise DeployError("Invalid pyproject.toml") from exc
+
+    @staticmethod
+    def specs(values, what):
+        if not isinstance(values, list) or not all(
+                isinstance(spec, str) and spec.strip() and not spec.lstrip().startswith("-")
+                and "\n" not in spec and len(spec) <= 300 for spec in values):
+            raise DeployError(f"Invalid {what} requirement specifiers")
+        return values
+
+    def dependency_inputs(self, target):
+        """Files to install into the shared dependency venv, generated inputs, and their content key."""
+        major, minor, machine = self.python_version()
+        digest = hashlib.sha256(f"{major}.{minor} {machine} {self.c.install_mode}\n".encode())
+        files, inputs = [], {}
+
+        def add(name, data):
+            digest.update(f"{name} {len(data)}\n".encode() + data)
+
+        project = self.pyproject(target)
+        if self.c.install_mode == "requirements":
+            for name in self.c.requirements:
+                path = target / name
+                if path.is_symlink() or not path.is_file():
+                    raise DeployError(f"Missing requirements file {name}")
+                add(name, path.read_bytes())
+                files.append("{source}/" + name)
+        elif (target / self.c.lock_file).is_file() and not (target / self.c.lock_file).is_symlink():
+            data = (target / self.c.lock_file).read_bytes()
+            lines = [line.split("#", 1)[0].strip()
+                     for line in data.decode(errors="replace").replace("\\\n", " ").splitlines()]
+            self.specs([line for line in lines if line], "lock file")
+            add(self.c.lock_file, data)
+            files.append("{source}/" + self.c.lock_file)
+        else:
+            table = (project or {}).get("project", {})
+            if not project or "dependencies" in table.get("dynamic", []):
+                raise DeployError("No lock file and no static pyproject dependencies")
+            specs = list(self.specs(table.get("dependencies", []), "project"))
+            optional = table.get("optional-dependencies", {})
+            for extra in self.c.pyproject_extras:
+                if extra not in optional:
+                    raise DeployError(f"pyproject has no [{extra}] extra")
+                specs += self.specs(optional[extra], f"[{extra}]")
+            inputs["project.txt"] = "\n".join(specs) + "\n"
+        if self.c.app_install:
+            # --no-build-isolation needs the build backend inside the dependency layer.
+            build = (project or {}).get("build-system", {}).get("requires", ["setuptools>=40.8.0"])
+            inputs["build.txt"] = "\n".join(self.specs(build, "build-system")) + "\n"
+        for name in sorted(inputs):
+            add(name, inputs[name].encode())
+            files.append("{inputs}/" + name)
+        return files, inputs, digest.hexdigest()
+
+    def fresh_venv(self, path):
+        if path.exists() or path.is_symlink():
+            # An interrupted build is never treated as a verified environment.
+            secure(path, directory=True)
+            shutil.rmtree(path)
+        path.mkdir(mode=0o755)
+        return path
+
+    def environment(self, target, previous=None, previous_venv=None):
+        sha = target.name
+        if not self.c.app_install:
+            if previous is not None and self.requirements_equal(previous, target):
+                return previous_venv, None
+            venv = self.fresh_venv(self.venvs / sha)
+            self.log(f"BUILD {sha}; permanent unprivileged venv")
+            self.sandbox(["/bin/bash", "-euc", BUILD_VENV, "autodeploy-build", str(venv),
+                          *["{source}/" + name for name in self.c.requirements]],
+                         target, sha, "build", writable=venv, network=True)
+            sync_tree(venv)
+            fsync_dir(self.venvs)
+            return venv, None
+        files, inputs, key = self.dependency_inputs(target)
+        deps = self.venvs / f"deps-{key}"
+        if deps.exists() or deps.is_symlink():
+            secure(deps, directory=True)
+        if (deps / COMPLETE).is_file():
+            self.log(f"REUSE dependency venv deps-{key[:12]}; dependency inputs unchanged")
+        else:
+            self.fresh_venv(deps)
+            self.log(f"BUILD dependency venv deps-{key[:12]} for {sha}")
+            self.sandbox(["/bin/bash", "-euc", BUILD_VENV, "autodeploy-deps", str(deps), *files],
+                         target, sha, "deps", writable=deps, network=True, inputs=inputs)
+            sync_tree(deps)
+            with open(deps / COMPLETE, "w") as handle:
+                handle.write(key + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            fsync_dir(deps)
+            fsync_dir(self.venvs)
+        self.deps_venv_ok(deps)
+        app = self.fresh_venv(self.venvs / sha)
+        self.log(f"INSTALL {sha} into its own venv (--no-deps --force-reinstall)")
+        self.sandbox(["/bin/bash", "-euc", APP_INSTALL, "autodeploy-install", str(app), str(deps), "{source}"],
+                     target, sha, "install", writable=app, writable_source=True)
+        sync_tree(app)
+        fsync_dir(self.venvs)
+        return self.venv(app), deps
+
+    def prepare(self, sha, previous=None, previous_venv=None):
         self.git("--git-dir", self.cache, "fetch", "--no-tags", "origin", "refs/heads/" + self.c.branch)
-        self.git("--git-dir", self.cache, "merge-base", "--is-ancestor", previous.name, sha)
+        if previous is not None:
+            self.git("--git-dir", self.cache, "merge-base", "--is-ancestor", previous.name, sha)
         self.git("--git-dir", self.cache, "merge-base", "--is-ancestor", sha, "FETCH_HEAD")
         target = self.releases / sha
         if not target.exists():
             self.git("--git-dir", self.cache, "worktree", "add", "--detach", target, sha)
             fsync_dir(self.releases)
         target = self.release(sha)
-        if self.requirements_equal(previous, target):
-            venv = previous_venv
-        else:
-            venv = self.venvs / sha
-            if venv.exists():
-                # An interrupted build is never treated as a verified environment.
-                secure(venv, directory=True)
-                shutil.rmtree(venv)
-            builder = pwd.getpwnam(self.c.build_user)
-            venv.mkdir(mode=0o755)
-            self.log(f"BUILD {sha}; permanent unprivileged venv")
-            self.sandbox(
-                ["/bin/bash", "-euc", BUILD_VENV, "autodeploy-build", str(venv),
-                 *["{source}/" + name for name in self.c.requirements]],
-                target, venv, sha, network=True)
-            sync_tree(venv)
-            fsync_dir(self.venvs)
+        venv, deps = self.environment(target, previous, previous_venv)
         self.sandbox([arg.replace("{python}", str(venv / "bin/python")) for arg in self.c.test_command],
-                     target, venv, sha)
+                     target, sha, "test")
         self.log(f"TESTED {sha}; isolated suite passed")
         sync_tree(target)
-        save_json(self.meta / f"{sha}.json", {"venv": str(venv), "staged_at": time.time()})
+        metadata = {"venv": str(venv), "staged_at": time.time()}
+        if deps:
+            metadata["deps_venv"] = str(deps)
+        save_json(self.meta / f"{sha}.json", metadata)
         return target, venv
+
+    def bootstrap(self, sha):
+        """Fresh install: build and test an approved SHA, then create the pointers. Never starts it."""
+        if not isinstance(sha, str) or not ci_gate.SHA.fullmatch(sha):
+            raise DeployError("Invalid approved SHA")
+        if self.current.is_symlink() and pathlib.Path(os.readlink(self.current)) != self.releases / sha:
+            raise DeployError("Already initialized with another release; use run or rollback")
+        props = self.properties()
+        if props.get("MainPID", "0") != "0" or props.get("ActiveState") not in ("inactive", "failed"):
+            raise DeployError("Stop the service before bootstrap")
+        if not pathlib.Path(self.c.state_dir).is_dir():
+            raise DeployError("App state directory is missing")
+        if pwd.getpwnam(self.c.build_user).pw_uid == 0:
+            raise DeployError("Use a separate unprivileged build account")
+        self.check_python()
+        target, venv = self.prepare(sha)
+        for link, value in ((self.runtime_venv, venv), (self.current, target)):
+            if link.exists() or link.is_symlink():
+                if not link.is_symlink() or pathlib.Path(os.readlink(link)) != value:
+                    raise DeployError("Bootstrap would replace an existing unexpected pointer")
+            else:
+                switch(link, value)
+        metadata = read_json(self.meta / f"{sha}.json")
+        metadata["deployed_at"] = time.time()
+        save_json(self.meta / f"{sha}.json", metadata)
+        self.log(f"BOOTSTRAPPED {sha}; enable and start {self.c.service} to go live")
 
     def checkpoint(self, transaction, phase):
         transaction["phase"] = phase
@@ -567,11 +1043,12 @@ class Controller:
         try:
             self.stop()
             self.checkpoint(data, "stopped")
-            self.command(self.c.backup_hook, env={
-                "AUTODEPLOY_CURRENT": str(previous), "AUTODEPLOY_VENV": str(previous_venv),
-                "AUTODEPLOY_SHA": target.name,
-                "AUTODEPLOY_STATE_DIR": self.c.state_dir, "AUTODEPLOY_ENV_FILE": self.c.env_file,
-            }, log=self.logs / f"{target.name}-backup.log")
+            if self.c.backup_hook:
+                self.command(self.c.backup_hook, env={
+                    "AUTODEPLOY_CURRENT": str(previous), "AUTODEPLOY_VENV": str(previous_venv),
+                    "AUTODEPLOY_SHA": target.name,
+                    "AUTODEPLOY_STATE_DIR": self.c.state_dir, "AUTODEPLOY_ENV_FILE": self.c.env_file,
+                }, log=self.logs / f"{target.name}-backup.log", label="backup hook")
             self.checkpoint(data, "switching")
             switch(self.current, target)
             switch(self.runtime_venv, venv)
@@ -586,7 +1063,24 @@ class Controller:
             raise
         self.log(f"DEPLOYED {target.name}; fresh stable healthy cycle")
         self.alert(f"Deployed {target.name[:12]}; healthy")
+        self.restart_dependents(f"Deployed {target.name[:12]}")
         return previous.name
+
+    def restart_dependents(self, reason):
+        """Restart services that load this app's runtime venv. Failure alerts; it never rolls back."""
+        failed = []
+        for unit in self.c.restart_after:
+            try:
+                self.command(["systemctl", "restart", unit], timeout=180)
+                if self.properties(unit).get("ActiveState") != "active":
+                    raise DeployError(f"{unit} is not active after restart")
+                self.log(f"RESTARTED dependent {unit}")
+            except DeployError:
+                failed.append(unit)
+        if failed:
+            self.log(f"ERROR dependent restart failed: {', '.join(failed)}")
+            self.alert(f"{reason}, but restarting {', '.join(failed)} failed; app kept; intervene")
+        return not failed
 
     def alert(self, message):
         self.alerted = True
@@ -599,22 +1093,12 @@ class Controller:
     def send_alert(self, message):
         # Never log HTTP exceptions: their text can contain the token-bearing URL.
         try:
-            secure(self.c.env_file)
-            if pathlib.Path(self.c.env_file).stat().st_mode & 0o077:
-                raise DeployError("Alert environment must be root-private")
-            import shlex
-            values = {}
-            for line in pathlib.Path(self.c.env_file).read_text().splitlines():
-                if not line.strip() or line.lstrip().startswith("#"):
-                    continue
-                key, separator, value = line.partition("=")
-                if separator and key.strip() in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
-                    parsed = shlex.split(value, comments=True)
-                    values[key.strip()] = " ".join(parsed)
-            token, chat = values.get("TELEGRAM_BOT_TOKEN"), values.get("TELEGRAM_CHAT_ID")
+            values = read_env_keys(self.c.alert_env_file or self.c.env_file,
+                                   {self.c.alert_token_key, self.c.alert_chat_key})
+            token, chat = values.get(self.c.alert_token_key), values.get(self.c.alert_chat_key)
             if not token or not chat:
                 raise DeployError("Alert credentials are missing")
-            body = urllib.parse.urlencode({"chat_id": chat, "text": message}).encode()
+            body = urllib.parse.urlencode({"chat_id": chat, "text": message[:3500]}).encode()
             request = urllib.request.Request(
                 f"https://api.telegram.org/bot{token}/sendMessage", data=body, method="POST")
             with urllib.request.urlopen(request, timeout=15) as response:
@@ -643,10 +1127,13 @@ class Controller:
                 self.release(path.name)
                 self.git("--git-dir", self.cache, "worktree", "remove", path)
                 (self.meta / f"{path.name}.json").unlink(missing_ok=True)
-        used = {read_json(path)["venv"] for path in self.meta.glob("*.json")}
+        used = {str(self.selected()[1])}
+        for path in self.meta.glob("*.json"):
+            metadata = read_json(path)
+            used.update(str(metadata[key]) for key in ("venv", "deps_venv") if metadata.get(key))
         for path in self.venvs.iterdir():
-            if (path.is_dir() and not path.is_symlink() and ci_gate.SHA.fullmatch(path.name)
-                    and str(path) not in used):
+            if (path.is_dir() and not path.is_symlink() and str(path) not in used
+                    and (ci_gate.SHA.fullmatch(path.name) or DEPS.fullmatch(path.name))):
                 secure(path, directory=True)
                 shutil.rmtree(path)
 
@@ -695,15 +1182,19 @@ class Controller:
         if sha == previous.name or sha == data.get("failed_sha"):
             self.log(f"SKIP {sha}; already selected or previously failed")
             return
-        try:
-            if not ci_gate.passed(self.c.repository, self.c.branch, sha):
-                self.log(f"WAIT {sha}; no qualifying successful push CI")
+        if self.c.ci_gate:
+            try:
+                if not ci_gate.passed(self.c.repository, self.c.branch, sha,
+                                      self.c.ci_workflow, self.c.ci_job):
+                    self.log(f"WAIT {sha}; no qualifying successful push CI")
+                    return
+            except ci_gate.GateError as exc:
+                data["wait_until"] = time.time() + getattr(exc, "retry_after", 300)
+                save_json(self.status, data)
+                self.log(f"WAIT {sha}; GitHub API unavailable, backing off")
                 return
-        except ci_gate.GateError as exc:
-            data["wait_until"] = time.time() + getattr(exc, "retry_after", 300)
-            save_json(self.status, data)
-            self.log(f"WAIT {sha}; GitHub API unavailable, backing off")
-            return
+        else:
+            self.log(f"CANDIDATE {sha}; no CI gate configured, the sandboxed suite is the gate")
         try:
             target, venv = self.prepare(sha, previous, previous_venv)
             if self.head() != sha:
@@ -713,10 +1204,11 @@ class Controller:
             previous_sha = self.transaction(target, venv)
         except (DeployError, OSError) as exc:
             self.record_failure(sha)
+            reason = str(exc) if isinstance(exc, DeployError) else type(exc).__name__
             self.alert(f"Deployment {sha[:12]} failed; "
                        + ("recovery journal remains; intervene" if self.journal.exists()
-                          else "previous release retained"))
-            raise DeployError(str(exc) if isinstance(exc, DeployError) else type(exc).__name__) from exc
+                          else "previous release retained") + "\n" + reason[:2500])
+            raise DeployError(reason) from exc
         try:
             self.prune(previous_sha)
         except (DeployError, OSError, KeyError) as exc:
@@ -736,6 +1228,8 @@ def main(argv=None):
     migration.add_argument("--source", required=True)
     migration.add_argument("--venv", required=True)
     migration.add_argument("--approved-sha", required=True)
+    bootstrap = commands.add_parser("bootstrap")
+    bootstrap.add_argument("--sha", required=True)
     rollback = commands.add_parser("rollback")
     rollback.add_argument("sha")
     commands.add_parser("retry")
@@ -750,6 +1244,8 @@ def main(argv=None):
             controller.initialize()
             if args.mode == "migrate":
                 controller.migrate(args.source, args.venv, args.approved_sha)
+            elif args.mode == "bootstrap":
+                controller.bootstrap(args.sha)
             elif args.mode == "recover":
                 controller.recover(boot=args.boot)
                 controller.selected()
@@ -764,7 +1260,7 @@ def main(argv=None):
                 target, venv = controller.selected()
                 controller.sandbox(
                     [arg.replace("{python}", str(venv / "bin/python")) for arg in controller.c.test_command],
-                    target, venv, target.name)
+                    target, target.name, "test")
                 controller.log(f"VERIFIED {target.name}; isolated suite passed")
             elif args.mode == "rollback":
                 controller.recover()
