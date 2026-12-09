@@ -65,11 +65,14 @@ class KitTests(unittest.TestCase):
             "print(json.dumps(result))\n"
         )
         busctl.chmod(0o700)
+        hostname = self.root / "bin/hostname"
+        hostname.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_HOSTNAME"\n')
+        hostname.chmod(0o700)
         for name in ("watch.lock", "run.lock"):
             (self.source / name).touch()
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PATH=f"{self.root / 'bin'}:{os.environ['PATH']}",
                         PISOBOT_TEST_ROOT=str(self.root),
-                        PISOBOT_EXPECT_HOST=subprocess.check_output(["hostname", "-s"], text=True).strip(),
+                        PISOBOT_EXPECT_HOST="fixture-source", TEST_HOSTNAME="fixture-source",
                         PISOBOT_EXPECT_ARCH=platform.machine(),
                         PISOBOT_STATE_DIR=str(self.source),
                         PISOBOT_ENV_FILE=str(self.root / "source.env"),
@@ -132,7 +135,8 @@ class KitTests(unittest.TestCase):
     def invoke(self, script, *args, importing=False, success=True, extra_env=None):
         env = self.env.copy()
         if importing:
-            env.update(PISOBOT_STATE_DIR=str(self.target), PISOBOT_ENV_FILE=str(self.root / "config/pisobot.env"))
+            env.update(PISOBOT_STATE_DIR=str(self.target), PISOBOT_ENV_FILE=str(self.root / "config/pisobot.env"),
+                       PISOBOT_EXPECT_HOST="fixture-target", TEST_HOSTNAME="fixture-target")
         env.update(extra_env or {})
         result = subprocess.run(["bash", str(KIT / script), *args], env=env, text=True, capture_output=True)
         output = result.stdout + result.stderr
@@ -224,16 +228,18 @@ class KitTests(unittest.TestCase):
                                                "TEST_TRACE": str(trace)})
         events = [json.loads(line) for line in trace.read_text().splitlines()]
         copy, = self.replaced_copies()
-        synced = [event["path"] for event in events if event["event"] == "synced"]
+        installed = events.index({"event": "command", "name": "install"})
+        synced = [event["path"] for event in events[:installed] if event["event"] == "synced"]
         self.assertEqual(synced, list(map(str, (copy, Path(str(copy) + ".sha256"), *copy.parents))))
         first_sync = next(i for i, event in enumerate(events) if event["event"] == "synced")
         verified = [i for i, event in enumerate(events) if event == {"event": "command", "name": "verify"}]
         self.assertLess(max(verified), first_sync)
-        installed = events.index({"event": "command", "name": "install"})
         first_move = next(i for i, event in enumerate(events) if event["event"] == "move")
-        last_sync = max(i for i, event in enumerate(events) if event["event"] == "synced")
+        last_sync = max(i for i, event in enumerate(events[:installed]) if event["event"] == "synced")
         self.assertLess(last_sync, installed)
         self.assertLess(installed, first_move)
+        marker_sync = events.index({"event": "synced", "path": str(self.target / ".import-in-progress")})
+        self.assertLess(marker_sync, first_move)
         self.assertEqual(self.copy_members(copy)["state/original-only"], b"must remain recoverable\n")
         self.assertIn("RESTORE TEST OK", self.restore_test(copy))
 
@@ -396,6 +402,64 @@ class KitTests(unittest.TestCase):
         self.import_archive(*self.acknowledge, success=False)
         self.assertIn("IMPORT OK", self.import_archive("--recovery", *self.acknowledge))
 
+    def peer_options(self):
+        identity = self.root / "target-identity"
+        subprocess.run(["age-keygen", "-o", str(identity)], check=True, capture_output=True)
+        public = self.root / "target-recipient"
+        public.write_bytes(subprocess.check_output(["age-keygen", "-y", str(identity)]))
+        return identity, public
+
+    def test_pi_peer_drill_and_final_export_to_both_recipients(self):
+        identity, public = self.peer_options()
+        options = ("--destination", "fixture-target", "--destination-recipient", str(public))
+        pi = {"PISOBOT_HOST_ROLE": "pi"}
+        args = ("--archive", str(self.archive))
+        self.invoke("vps-export.sh", *args, "--quiesced", *options, extra_env=pi)
+        self.assertFalse((self.source / "HANDED-OFF-TO-PI").exists())
+        incoming = {"PISOBOT_AGE_IDENTITY": str(identity)}
+        self.assertIn("RESTORE TEST OK", self.invoke("pi-import.sh", *args, "--restore-test",
+                                                   "--expect-source", "fixture-source", importing=True,
+                                                   extra_env=incoming))
+        self.invoke("pi-import.sh", *args, *self.acknowledge, importing=True, success=False, extra_env=incoming)
+        self.assertEqual([], list(self.target.iterdir()))
+        self.archive.unlink()
+        self.archive.with_suffix(".age.sha256").unlink()
+        self.invoke("vps-export.sh", *args, "--final", *options, extra_env=pi)
+        self.assertTrue((self.source / "HANDED-OFF-TO-PI").exists())
+        manifest = json.loads(self.copy_members(self.archive)["manifest.json"])
+        self.assertEqual(manifest["destination_host"], "fixture-target")
+        self.assertIn("different destination", self.invoke(
+            "pi-import.sh", *args, *self.acknowledge, importing=True, success=False,
+            extra_env={**incoming, "PISOBOT_EXPECT_HOST": "third-pi", "TEST_HOSTNAME": "third-pi"}))
+        self.assertIn("IMPORT OK", self.invoke("pi-import.sh", *args, *self.acknowledge, importing=True,
+                                              extra_env=incoming))
+        self.assertTrue((self.source / "HANDED-OFF-TO-PI").exists())
+
+    def test_pi_peer_self_transfer_and_private_recipient_refused_before_fencing(self):
+        identity, public = self.peer_options()
+        for destination, recipient, message in (
+            ("Fixture-Source", public, "hostnames must differ"),
+            ("fixture-target", identity, "public age recipient"),
+        ):
+            with self.subTest(message=message):
+                self.assertIn(message, self.invoke(
+                    "vps-export.sh", "--archive", str(self.archive), "--final", "--destination", destination,
+                    "--destination-recipient", str(recipient), success=False, extra_env={"PISOBOT_HOST_ROLE": "pi"}))
+                self.assertFalse(self.archive.exists())
+                self.assertFalse((self.source / "HANDED-OFF-TO-PI").exists())
+        self.assertIn("hostnames must differ", self.import_archive(
+            "--source-stopped", "Fixture-Target", "--dry-run", success=False))
+        self.assertIn("hostnames must differ", self.import_archive(
+            "--restore-test", "--expect-source", "fixture-target", success=False))
+
+    def test_local_recovery_is_not_a_self_handoff(self):
+        self.prepare_replacement()
+        self.import_archive(*self.acknowledge, "--replace-state")
+        copy, = self.replaced_copies()
+        self.assertIn("IMPORT OK", self.invoke("pi-import.sh", "--archive", str(copy), "--recover-local",
+                                              "--replace-state", importing=True))
+        self.assertTrue((self.target / "original-only").exists())
+
     def test_corrupt_ciphertext_rejected_before_destination_changes(self):
         self.export("--final")
         with self.archive.open("ab") as output:
@@ -438,6 +502,10 @@ class KitTests(unittest.TestCase):
                 self.assertFalse((self.source / "HANDED-OFF-TO-PI").exists())
                 self.assertFalse(self.archive.exists())
         self.export("--final")
+        output = self.invoke("pi-import.sh", "--archive", str(self.archive), *self.acknowledge,
+                             importing=True, success=False, extra_env={"TEST_FENCE": "guard"})
+        self.assertIn("Loaded watcher lacks", output)
+        self.assertFalse((self.target / ".import-in-progress").exists())
 
     def test_export_refuses_dotenv_and_untracked_files_before_fencing(self):
         for filename, symlink in ((".env", False), (".env", True), ("untracked.txt", False)):
