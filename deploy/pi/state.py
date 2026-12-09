@@ -598,6 +598,11 @@ def main(args):
         pack(Path(args[0]))
     elif command == "unpack":
         unpack(Path(args[0]))
+    elif command == "snapshot-revision":
+        revision = json.loads((Path(args[0]) / "manifest.json").read_text()).get("revision")
+        require(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{40,64}", revision),
+                "Cannot identify the snapshot's application commit")
+        print(revision)
     elif command == "verify":
         verify(Path(args[0]), *args[1:])
     elif command == "install":

@@ -45,7 +45,17 @@ Require an active, enabled watcher and a clean checkout without an app-local
 expected source SHA was `b8b3b38116353ddf2163140782afa3775f006094`. Do not
 substitute `2a87b81` or the kit SHA: imports compare the exact commit, not tree
 equivalence. If the reported revision differs, explicitly review it before
-proceeding. Check space on both Pis with `df -h / /run`; the export needs
+proceeding.
+
+The source commit predates the hash-pinned `requirements*.lock` files, so the
+Pi 5 cannot bootstrap it (provisioning requires a locked release). Bootstrap the
+Pi 5 at the approved **locked** commit on `main` (`RELEASE`, which must descend
+from `SHA`) and import with `--allow-newer-release`: the import then accepts
+the snapshot when the installed release strictly descends from the snapshot
+commit, refuses unrelated or older releases, and logs the accepted pair.
+Review the state compatibility between `SHA` and `RELEASE` first (state files,
+SQLite schemas and JSON keys); for `b8b3b38` → `4c64c2c` no persisted format
+changed. Never deploy to the Pi 4 to make the commits match. Check space on both Pis with `df -h / /run`; the export needs
 more than twice the state size plus 16 MiB in scratch. If `/run` is too small,
 use a separate root-owned mode-700 disk scratch path with `PISOBOT_TMP_DIR`
 and privately clean residual plaintext after a crash. Do not use the Pi 4 USB
@@ -89,8 +99,8 @@ KIT=/opt/pisobot/pi5-kit
 installation or active watcher. Provisioning installs straight into the
 auto-deployer's layout: it installs the kit, the controller
 (`/opt/autodeploy`, `/etc/autodeploy/pisobot.conf`, template units) and then
-runs `deploy.py bootstrap --sha "$SHA"`, which fetches `main` into
-`/opt/pisobot/cache.git`, creates the worktree `releases/$SHA`, builds its venv
+runs `deploy.py bootstrap --sha "$RELEASE"`, which fetches `main` into
+`/opt/pisobot/cache.git`, creates the worktree `releases/$RELEASE`, builds its venv
 as `pisobot-build`, runs the full app suite in the isolated sandbox and only
 then creates `current` and `runtime-venv`. There is no `/opt/pisobot/app` or
 `/opt/pisobot/venv` on the Pi 5.
@@ -104,13 +114,15 @@ cat /etc/os-release
 lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
 sudo -n apt-get update
 sudo -n apt-get install -y git ca-certificates
-SHA=b8b3b38116353ddf2163140782afa3775f006094  # replace only with the verified approved source SHA
+SHA=b8b3b38116353ddf2163140782afa3775f006094  # the verified Pi 4 source SHA (step 1)
+RELEASE=REPLACE_WITH_APPROVED_LOCKED_MAIN_SHA  # locked commit on main that descends from SHA
+git ls-remote https://github.com/HenryCorn/PisoBot.git refs/heads/main
 KIT=/opt/pisobot/pi5-kit
 test ! -e /opt/pisobot/current
 sudo -n env PISOBOT_EXPECT_HOST=raspicinco PISOBOT_EXPECT_ARCH=aarch64 \
-  bash "$KIT/pi-provision.sh" --root-disk --release "$SHA" --dry-run
+  bash "$KIT/pi-provision.sh" --root-disk --release "$RELEASE" --dry-run
 sudo -n env PISOBOT_EXPECT_HOST=raspicinco PISOBOT_EXPECT_ARCH=aarch64 \
-  bash "$KIT/pi-provision.sh" --root-disk --release "$SHA"
+  bash "$KIT/pi-provision.sh" --root-disk --release "$RELEASE"
 sudo -n test -x /usr/lib/chromium/chromium
 node --version
 timedatectl show -p NTPSynchronized --value
@@ -119,8 +131,11 @@ grep -qw memory /sys/fs/cgroup/cgroup.controllers
 ```
 
 Require `BOOTSTRAPPED`, the Pillow check, `PROVISION OK`, NTP `yes`, and the
-watcher, backup and auto-deploy timers inactive/disabled. The SHA must be an
-ancestor of `main` (bootstrap refuses otherwise). The OpenRent memory limits
+watcher, backup and auto-deploy timers inactive/disabled. `RELEASE` must be
+an ancestor of `main` (bootstrap refuses otherwise); the import later checks
+that `RELEASE` descends from the snapshot's source `SHA`. The archive's age
+encryption does not authenticate its sender: transfer it only over the pinned
+SSH paths below and compare its `.sha256` on both Pis before importing. The OpenRent memory limits
 and the deployer sandbox's `MemoryMax` are not enforced unless the last check
 passes (raspicinco currently boots with `cgroup_disable=memory`). On Raspberry Pi OS, if the boot
 command line has `cgroup_disable=memory`, remove that argument and add
@@ -140,7 +155,7 @@ whose private identity is already kept offline, not on Pi 4. Pi 5 nightly
 archives must be decryptable by Pi 5 and this recovery identity **only**.
 
 Bootstrap already ran the real app suite from the verified commit in the
-isolated sandbox (`/opt/pisobot/deploy-logs/$SHA-test.log`). Before stopping
+isolated sandbox (`/opt/pisobot/deploy-logs/$RELEASE-test.log`). Before stopping
 the Pi 4, run the fake-state kit suite as `dwight` on Pi 5 in a **separate
 nonproduction checkout**. It includes real `age` and a `--restore-test
 --expect-source` import and never uses the installed paths, production
@@ -149,11 +164,11 @@ the rehearsal checkout: the environment allowlist test also needs the
 application source and `deploy/vps/pisobot.env.example`.
 
 ```sh
-sudo -n grep -E '^Ran |^OK|^FAILED' "/opt/pisobot/deploy-logs/$SHA-test.log"
+sudo -n grep -E '^Ran |^OK|^FAILED' "/opt/pisobot/deploy-logs/$RELEASE-test.log"
 cd "$HOME"
 git clone --no-checkout https://github.com/HenryCorn/PisoBot.git pisobot-pi5-rehearsal
 cd pisobot-pi5-rehearsal
-git checkout --detach "$SHA"
+git checkout --detach "$RELEASE"
 cp -R /opt/pisobot/pi5-kit/. deploy/pi/
 log="$HOME/pisobot-pi5-kit.log"
 python3 -m unittest discover -s deploy/pi >"$log" 2>&1 || {
@@ -326,7 +341,7 @@ stopped/disabled. Coordinate Pi 4 downtime and any firewall/SSH reloads.
      PISOBOT_APP_DIR=/opt/pisobot/current PISOBOT_VENV_DIR=/opt/pisobot/runtime-venv \
      PISOBOT_AGE_IDENTITY=/etc/pisobot/backup.agekey \
      bash /opt/pisobot/pi5-kit/pi-import.sh --source-stopped raspicuatro \
-     --archive /var/backups/pisobot/pi5-final.age
+     --allow-newer-release --archive /var/backups/pisobot/pi5-final.age
    ```
 
    Require `IMPORT OK`. A new destination should be empty; don't pass
@@ -584,6 +599,14 @@ sudo -n env PISOBOT_EXPECT_HOST=raspicuatro PISOBOT_EXPECT_ARCH=aarch64 \
   --archive /var/backups/pisobot/pi4-rollback.age
 sudo -n systemctl enable --now pisobot-watch.service
 ```
+
+Because the Pi 5 runs a newer release than the Pi 4, an archive exported by
+the Pi 5 records the newer commit and the Pi 4 import above refuses it
+("deploy the source commit first"); `--allow-newer-release` never accepts an
+older release. Shortly after cutover, prefer the no-import rollback: leave the
+Pi 5 stopped and fenced and unfence the Pi 4 with its own pre-cutover state
+(choices made on the Pi 5 since cutover are lost). Importing Pi 5 state back
+into the Pi 4 needs a reviewed decision to update the Pi 4 to the same commit.
 
 Run the same full cycle and Telegram checks on Pi 4. Keep the Pi 5 marker
 and its watcher disabled, retain encrypted safety copies, and reconfigure

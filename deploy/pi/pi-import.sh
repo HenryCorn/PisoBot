@@ -11,6 +11,7 @@ RECOVERY=0
 LOCAL_RECOVERY=0
 REPLACE_STATE=0
 ALLOW_OLDER=0
+ALLOW_NEWER=0
 COPY=""
 while (( $# )); do
     case "$1" in
@@ -20,12 +21,14 @@ while (( $# )); do
         --recover-local) LOCAL_RECOVERY=1; shift ;;
         --replace-state) REPLACE_STATE=1; shift ;;
         --allow-older-archive) ALLOW_OLDER=1; shift ;;
+        --allow-newer-release) ALLOW_NEWER=1; shift ;;
         --archive) [[ $# -ge 2 ]] || die "--archive needs a path"; ARCHIVE="$2"; shift 2 ;;
         --source-stopped) [[ $# -ge 2 ]] || die "--source-stopped needs a hostname"; SOURCE_HOST="$2"; shift 2 ;;
         --expect-source) [[ $# -ge 2 && -n "$2" ]] || die "--expect-source needs a hostname"; EXPECT_SOURCE="$2"; shift 2 ;;
         --help)
             note "Usage: pi-import.sh --archive /absolute/file.age --source-stopped SOURCE [--recovery] [--dry-run]"
             note "       [--replace-state [--allow-older-archive]]   (only when the destination already holds state)"
+            note "       [--allow-newer-release]   (installed release may strictly descend from the snapshot commit)"
             note "Or: pi-import.sh --archive /absolute/file.age --restore-test [--expect-source HOST] [--dry-run]"
             note "Or: pi-import.sh --archive /absolute/file.age --recover-local [--replace-state]"
             note "Required: PISOBOT_EXPECT_HOST, PISOBOT_AGE_IDENTITY. Never enables the service."
@@ -37,6 +40,8 @@ while (( $# )); do
 done
 (( REPLACE_STATE || ! ALLOW_OLDER )) || die "--allow-older-archive only applies together with --replace-state."
 (( ! RESTORE_TEST || ! REPLACE_STATE )) || die "--replace-state does not apply to --restore-test (it never installs)."
+(( ! ALLOW_NEWER || ( ! RESTORE_TEST && ! LOCAL_RECOVERY ) )) ||
+    die "--allow-newer-release only applies to a peer import with --source-stopped."
 [[ -z "$EXPECT_SOURCE" || "$RESTORE_TEST" == 1 ]] || die "--expect-source is for restore drills; use --source-stopped for real imports."
 [[ "$LOCAL_RECOVERY" == 0 || ( "$RECOVERY" == 0 && "$RESTORE_TEST" == 0 && -z "$SOURCE_HOST" ) ]] ||
     die "--recover-local is separate from peer import and restore drills."
@@ -57,7 +62,8 @@ if (( DRY_RUN )); then
     if (( RESTORE_TEST )); then
         note "Would discard the restored scratch copy; no production writes, tests, network or scans."
     else
-        note "Would require destination stopped/disabled, source fenced, matching app commit and mounted state."
+        note "Would require destination stopped/disabled, source fenced, matching app commit (or, with --allow-newer-release,"
+        note "a release descending from it) and mounted state."
         note "Would refuse a destination that already holds state unless --replace-state; then would first store a"
         note "verified encrypted copy of it under $PREVIOUS_DIR (needs PISOBOT_AGE_RECIPIENTS) and refuse an"
         note "archive older than the existing state unless --allow-older-archive."
@@ -95,10 +101,22 @@ fi
 MODE=final
 (( ! RECOVERY )) || MODE=recovery
 REVISION="$(revision)"
+EXPECT_REVISION="$REVISION"
+if (( ALLOW_NEWER )); then
+    SNAP_REVISION="$("$PYTHON" "$KIT_DIR/state.py" snapshot-revision "$WORK/restored")"
+    if [[ "$SNAP_REVISION" != "$REVISION" ]]; then
+        git -c safe.directory="$APP" -C "$APP" cat-file -e "$SNAP_REVISION^{commit}" 2>/dev/null ||
+            die "Snapshot commit $SNAP_REVISION is not in the installed release's history."
+        git -c safe.directory="$APP" -C "$APP" merge-base --is-ancestor "$SNAP_REVISION" "$REVISION" ||
+            die "Installed release $REVISION does not descend from snapshot commit $SNAP_REVISION."
+        note "Accepting newer release $REVISION: it descends from snapshot commit $SNAP_REVISION (--allow-newer-release)."
+        EXPECT_REVISION="$SNAP_REVISION"
+    fi
+fi
 if (( LOCAL_RECOVERY )); then
     "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" local-recovery "$PISOBOT_EXPECT_HOST" "$REVISION"
 else
-    "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" "$MODE" "$SOURCE_HOST" "$REVISION" "$PISOBOT_EXPECT_HOST"
+    "$PYTHON" "$KIT_DIR/state.py" verify "$WORK/restored" "$MODE" "$SOURCE_HOST" "$EXPECT_REVISION" "$PISOBOT_EXPECT_HOST"
 fi
 "$PYTHON" "$KIT_DIR/state.py" env-check "$WORK/restored/env/pisobot.env" "$STATE"
 [[ -x "$VENV/bin/python" ]] || die "Provision the virtualenv first."

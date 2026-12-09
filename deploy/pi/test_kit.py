@@ -585,6 +585,67 @@ class KitTests(unittest.TestCase):
         self.import_archive(*self.acknowledge, success=False)
         self.assertEqual(list(self.target.iterdir()), [])
 
+    def _git(self, *args):
+        subprocess.run(["git", "-C", str(self.app), "-c", "user.name=Kit test", "-c", "user.email=test@example.invalid",
+                        *args], check=True, capture_output=True)
+
+    def test_newer_descendant_release_needs_the_explicit_flag(self):
+        self.export("--final")
+        self._git("commit", "--allow-empty", "--quiet", "-m", "Newer release")
+        self.assertIn("deploy the source commit first", self.import_archive(*self.acknowledge, success=False))
+        self.assertEqual(list(self.target.iterdir()), [])
+        output = self.import_archive(*self.acknowledge, "--allow-newer-release")
+        self.assertIn("Accepting newer release", output)
+        self.assertIn("IMPORT OK", output)
+
+    def test_allow_newer_release_matching_commit_imports_normally(self):
+        self.export("--final")
+        output = self.import_archive(*self.acknowledge, "--allow-newer-release")
+        self.assertNotIn("Accepting newer release", output)
+        self.assertIn("IMPORT OK", output)
+
+    def test_allow_newer_release_refuses_an_unrelated_release(self):
+        self.export("--final")
+        self._git("checkout", "--quiet", "--orphan", "unrelated")
+        self._git("commit", "--quiet", "-m", "Unrelated history")
+        output = self.import_archive(*self.acknowledge, "--allow-newer-release", success=False)
+        self.assertIn("does not descend from snapshot commit", output)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_allow_newer_release_refuses_an_older_release(self):
+        self._git("commit", "--allow-empty", "--quiet", "-m", "Newer source")
+        self.export("--final")
+        self._git("reset", "--quiet", "--hard", "HEAD~1")
+        output = self.import_archive(*self.acknowledge, "--allow-newer-release", success=False)
+        self.assertIn("does not descend from snapshot commit", output)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_allow_newer_release_refuses_a_snapshot_commit_missing_from_history(self):
+        self.export("--final")
+        self._git("commit", "--allow-empty", "--quiet", "-m", "Newer release")
+        source_rev = subprocess.check_output(["git", "-C", str(self.app), "rev-parse", "HEAD~1"], text=True).strip()
+        # Rewrite history so the snapshot commit is gone from the release repository.
+        self._git("checkout", "--quiet", "--orphan", "rewritten")
+        self._git("commit", "--quiet", "-m", "Rewritten history")
+        self._git("branch", "-D", "--quiet", "master") if subprocess.run(
+            ["git", "-C", str(self.app), "rev-parse", "--verify", "--quiet", "master"], capture_output=True).returncode == 0 else None
+        self._git("branch", "-D", "--quiet", "main") if subprocess.run(
+            ["git", "-C", str(self.app), "rev-parse", "--verify", "--quiet", "main"], capture_output=True).returncode == 0 else None
+        self._git("reflog", "expire", "--expire=now", "--all")
+        self._git("gc", "--quiet", "--prune=now")
+        self.assertNotEqual(0, subprocess.run(["git", "-C", str(self.app), "cat-file", "-e", source_rev + "^{commit}"],
+                                              capture_output=True).returncode)
+        output = self.import_archive(*self.acknowledge, "--allow-newer-release", success=False)
+        self.assertIn("not in the installed release's history", output)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_allow_newer_release_only_applies_to_peer_imports(self):
+        self.export("--final")
+        for flags in (("--restore-test",), ("--recover-local",)):
+            with self.subTest(flags=flags):
+                output = self.import_archive(*flags, "--allow-newer-release", success=False)
+                self.assertIn("--allow-newer-release only applies", output)
+
     def test_failed_tests_or_scan_keep_the_marker_and_scrub_plaintext_but_not_the_prior_state(self):
         self.export("--final")
         self.import_archive(*self.acknowledge)
