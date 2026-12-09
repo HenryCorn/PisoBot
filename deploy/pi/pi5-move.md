@@ -114,16 +114,26 @@ sudo -n env PISOBOT_EXPECT_HOST=raspicinco PISOBOT_EXPECT_ARCH=aarch64 \
 sudo -n test -x /usr/lib/chromium/chromium
 node --version
 timedatectl show -p NTPSynchronized --value
-systemctl show pisobot-watch.service pisobot-backup.timer -p Id -p ActiveState -p UnitFileState
+systemctl show pisobot-watch.service pisobot-backup.timer autodeploy@pisobot.timer -p Id -p ActiveState -p UnitFileState
+grep -qw memory /sys/fs/cgroup/cgroup.controllers
 ```
 
 Require `BOOTSTRAPPED`, the Pillow check, `PROVISION OK`, NTP `yes`, and the
 watcher, backup and auto-deploy timers inactive/disabled. The SHA must be an
-ancestor of `main` (bootstrap refuses otherwise). The watcher's `autodeploy.conf`
-drop-in runs it from `current`/`runtime-venv` after `autodeploy-recover@pisobot`.
-Bootstrap logs are in `/opt/pisobot/deploy-logs/`. A re-run keeps the selected
-release (the deployer owns upgrades) and only refreshes system configuration.
-Keep the auto-deploy timer off throughout the migration. The Pi 5's age identity was generated locally in
+ancestor of `main` (bootstrap refuses otherwise). The OpenRent memory limits
+and the deployer sandbox's `MemoryMax` are not enforced unless the last check
+passes (raspicinco currently boots with `cgroup_disable=memory`). On Raspberry Pi OS, if the boot
+command line has `cgroup_disable=memory`, remove that argument and add
+`cgroup_enable=memory` to the existing single line in
+`/boot/firmware/cmdline.txt` using `sudoedit -n`. Reboot **only the Pi 5**
+before cutover, then rerun the cgroup and NTP checks. Do not relax the
+Chromium sandbox.
+
+The watcher's `autodeploy.conf` drop-in runs it from `current`/`runtime-venv`
+after `autodeploy-recover@pisobot`. Bootstrap logs are in
+`/opt/pisobot/deploy-logs/`. A re-run keeps the selected release (the deployer
+owns upgrades) and only refreshes system configuration. Keep the auto-deploy
+timer off throughout the migration. The Pi 5's age identity was generated locally in
 `/etc/pisobot/backup.agekey` (root 0600); its private key never transits either
 peer or the laptop. Arrange an owner-controlled disaster recovery recipient
 whose private identity is already kept offline, not on Pi 4. Pi 5 nightly
@@ -131,14 +141,22 @@ archives must be decryptable by Pi 5 and this recovery identity **only**.
 
 Bootstrap already ran the real app suite from the verified commit in the
 isolated sandbox (`/opt/pisobot/deploy-logs/$SHA-test.log`). Before stopping
-the Pi 4, run the fake-state kit suite as `dwight` on Pi 5. It includes real
-`age` and a `--restore-test --expect-source` import and never uses the
-installed paths, production credentials, or system units:
+the Pi 4, run the fake-state kit suite as `dwight` on Pi 5 in a **separate
+nonproduction checkout**. It includes real `age` and a `--restore-test
+--expect-source` import and never uses the installed paths, production
+credentials, or system units. Run it with the reviewed kit under `deploy/pi` in
+the rehearsal checkout: the environment allowlist test also needs the
+application source and `deploy/vps/pisobot.env.example`.
 
 ```sh
 sudo -n grep -E '^Ran |^OK|^FAILED' "/opt/pisobot/deploy-logs/$SHA-test.log"
+cd "$HOME"
+git clone --no-checkout https://github.com/HenryCorn/PisoBot.git pisobot-pi5-rehearsal
+cd pisobot-pi5-rehearsal
+git checkout --detach "$SHA"
+cp -R /opt/pisobot/pi5-kit/. deploy/pi/
 log="$HOME/pisobot-pi5-kit.log"
-python3 -m unittest discover -s /opt/pisobot/pi5-kit >"$log" 2>&1 || {
+python3 -m unittest discover -s deploy/pi >"$log" 2>&1 || {
   grep -E '^Ran |^FAILED' "$log"; exit 1;
 }
 grep -E '^Ran |^OK|^FAILED' "$log"
