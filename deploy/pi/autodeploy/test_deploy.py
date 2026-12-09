@@ -560,6 +560,32 @@ class LogAndConfigTests(unittest.TestCase):
         with self.assertRaises(deploy.DeployError):
             self.controller(**dict(fixture, repo_url="ssh://git@localhost/srv/private.git"))
 
+    def test_sandbox_escapes_dollars_from_systemd_expansion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = deploy.Config(name="example", repository="Owner/app", repo_url="x",
+                                   service="example.service", root=directory, state_dir="/var/lib/example",
+                                   env_file="/etc/example/env", build_user="nobody", test_command=["x"],
+                                   test_env={"PRICE": "$5"})
+            controller = deploy.Controller(config)
+            for path in (controller.logs, controller.root / "scratch"):
+                path.mkdir()
+            source = pathlib.Path(directory) / "src"
+            source.mkdir()
+            builder = mock.Mock(pw_uid=os.getuid(), pw_gid=os.getgid())
+            with mock.patch.object(deploy.pwd, "getpwnam", return_value=builder), \
+                    mock.patch.object(deploy, "set_owner"), mock.patch.object(deploy.os, "chown"), \
+                    mock.patch.object(controller, "finish_build"), \
+                    mock.patch.object(controller, "command") as command:
+                controller.sandbox(["/bin/bash", "-euc", deploy.BUILD_VENV, "name", "{source}/r.txt"],
+                                   source, "a" * 40, "build")
+        args = command.call_args.args[0]
+        payload = args[args.index("/usr/bin/env"):]
+        self.assertTrue(all("$" not in arg.replace("$$", "") for arg in payload))
+        restored = [arg.replace("$$", "$") for arg in payload]
+        self.assertIn(deploy.BUILD_VENV, restored)
+        self.assertIn("PRICE=$5", restored)
+        self.assertTrue(restored[-1].endswith("/source/r.txt"))
+
     def test_shipped_configs_validate_without_service_runtime_test_env(self):
         directory = pathlib.Path(__file__).resolve().parent
         for name in ("pisobot", "flightwatch"):

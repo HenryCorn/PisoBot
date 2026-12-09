@@ -329,7 +329,7 @@ class Config:
         if self.git_ssh_key:
             allowed = self.repo_url in (f"git@github.com:{self.repository}.git",
                                         f"ssh://git@github.com/{self.repository}.git")
-            local = re.fullmatch(r"ssh://[a-z_][a-z0-9_-]*@localhost(/[A-Za-z0-9_./-]+)", self.repo_url)
+            local = re.fullmatch(r"ssh://[a-z_][a-z0-9_-]*@localhost(?::\d{1,5})?(/[A-Za-z0-9_./-]+)", self.repo_url)
             if not allowed and not (fixture and local and safe_path(local[1])
                                     and pathlib.Path(local[1]).is_relative_to(FIXTURE)):
                 raise DeployError("SSH deploy keys are only for GitHub SSH URLs (or fenced fixtures)")
@@ -785,9 +785,12 @@ class Controller:
                     "--service-type=exec", f"--unit={unit}"]
             for option in options:
                 args.extend(["--property", option])
-            args.extend(["/usr/bin/env", "-i", *[f"{key}={value}" for key, value in environment.items()]])
-            args.extend(str(arg).replace("{source}", str(scratch / "source"))
-                        .replace("{inputs}", str(scratch / "inputs")) for arg in command)
+            payload = ["/usr/bin/env", "-i", *[f"{key}={value}" for key, value in environment.items()]]
+            payload.extend(str(arg).replace("{source}", str(scratch / "source"))
+                           .replace("{inputs}", str(scratch / "inputs")) for arg in command)
+            # systemd expands $VAR and ${VAR} in transient ExecStart arguments (it emptied
+            # ${#requirements[@]} and silently skipped installs); "$$" is its literal "$".
+            args.extend(arg.replace("$", "$$") for arg in payload)
             self.command(args, timeout=timeout + 30, log=self.logs / f"{sha}-{phase}.log",
                          label=f"{phase} {sha[:12]}")
         finally:
