@@ -112,10 +112,18 @@ sudo -n test -x /usr/lib/chromium/chromium
 node --version
 timedatectl show -p NTPSynchronized --value
 systemctl show pisobot-watch.service pisobot-backup.timer -p Id -p ActiveState -p UnitFileState
+grep -qw memory /sys/fs/cgroup/cgroup.controllers
 ```
 
 Require `PROVISION OK`, NTP `yes`, and both units inactive/disabled. The
-watcher already uses `current` and `runtime-venv`; the baseline venv stays
+OpenRent memory limits are not enforced unless the last check passes. On
+Raspberry Pi OS, if the boot command line has `cgroup_disable=memory`,
+remove that argument and add `cgroup_enable=memory` to the existing single
+line in `/boot/firmware/cmdline.txt` using `sudoedit -n`. Reboot **only the
+Pi 5** before cutover, then rerun the cgroup and NTP checks. Do not relax the
+Chromium sandbox.
+
+The watcher already uses `current` and `runtime-venv`; the baseline venv stays
 in `/opt/pisobot/venv` at its build path. Keep both auto-deploy timers off
 throughout the migration. The Pi 5's age identity was generated locally in
 `/etc/pisobot/backup.agekey` (root 0600); its private key never transits either
@@ -127,7 +135,9 @@ Before stopping the Pi 4, run the fake-state kit suite as `dwight` on
 Pi 5 and the real app suite from the verified commit in a **separate
 nonproduction checkout**. The kit suite includes real `age` and a
 `--restore-test --expect-source` import and never uses the installed paths,
-production credentials, or system units:
+production credentials, or system units. Run it with the reviewed kit under
+`deploy/pi` in the rehearsal checkout: the environment allowlist test also
+needs the application source and `deploy/vps/pisobot.env.example`.
 
 ```sh
 cd "$HOME"
@@ -139,8 +149,9 @@ log="$HOME/pisobot-pi5-app.log"
   grep -E '^Ran |^FAILED' "$log"; exit 1;
 }
 grep -E '^Ran |^OK|^FAILED' "$log"
+cp -R /opt/pisobot/pi5-kit/. deploy/pi/
 log="$HOME/pisobot-pi5-kit.log"
-python3 -m unittest discover -s /opt/pisobot/pi5-kit >"$log" 2>&1 || {
+python3 -m unittest discover -s deploy/pi >"$log" 2>&1 || {
   grep -E '^Ran |^FAILED' "$log"; exit 1;
 }
 grep -E '^Ran |^OK|^FAILED' "$log"
