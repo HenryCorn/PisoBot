@@ -44,10 +44,18 @@ umask 022
 /usr/bin/python3 -m venv "$1"
 venv="$1"
 shift
+options=(--no-input)
+while (( $# )) && [[ "$1" != "--" && "$1" == -* ]]; do
+    options+=("$1")
+    shift
+done
+if [[ "${1:-}" == "--" ]]; then
+    shift
+fi
 requirements=()
 for filename in "$@"; do requirements+=(-r "$filename"); done
 if (( ${#requirements[@]} )); then
-    "$venv/bin/python" -m pip install --no-input "${requirements[@]}"
+    "$venv/bin/python" -m pip install "${options[@]}" "${requirements[@]}"
 fi
 "$venv/bin/python" -m pip check
 '''
@@ -63,6 +71,11 @@ printf '%s\\n' "$(purelib "$deps")" > "$(purelib "$app")/_autodeploy_deps.pth"
 "$app/bin/python" -m pip check
 '''
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]+\Z")
+FILENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
+PINNED_REQ = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)(\[[A-Za-z0-9_,.-]+\])?==[A-Za-z0-9_.!+-]+\Z")
+PKG_HEAD = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)")
+SHA256_HASH = re.compile(r"--hash=sha256:[0-9a-f]{64}\Z")
+ANY_HASH = re.compile(r"--hash=[A-Za-z0-9_]+:[0-9a-fA-F]+\Z")
 ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 UNIT = re.compile(r"[a-zA-Z0-9_.@-]+\.service\Z")
 DEPS = re.compile(r"deps-[0-9a-f]{64}\Z")
@@ -86,6 +99,13 @@ class DeployError(Exception):
 def safe_path(value):
     return (isinstance(value, str) and SAFE_PATH.fullmatch(value) is not None
             and ".." not in pathlib.Path(value).parts)
+
+
+def normalize_pkg(spec):
+    match = PKG_HEAD.match(spec.strip())
+    if not match:
+        raise DeployError(f"Invalid requirement specifier: {spec!r}")
+    return re.sub(r"[-_.]+", "-", match.group(1)).lower()
 
 
 def summarize(text):
@@ -266,6 +286,9 @@ class Config:
     install_mode: str = "requirements"
     requirements: list = dataclasses.field(default_factory=lambda: ["requirements.txt"])
     lock_file: str = "requirements.lock"
+    lock_files: list = dataclasses.field(default_factory=list)
+    require_hashes: bool = None
+    only_binary: bool = False
     pyproject_extras: list = dataclasses.field(default_factory=list)
     app_install: bool = False
     python_min: str = ""
@@ -300,6 +323,9 @@ class Config:
             raise DeployError("Invalid app configuration") from exc
         config.validate()
         return config
+
+    def locks(self):
+        return list(self.lock_files) if self.lock_files else [self.lock_file]
 
     def fixture(self):
         """Rehearsal fixtures may use local repos, but only fully fenced below /opt/autodeploy-test."""
@@ -358,15 +384,27 @@ class Config:
         if (not isinstance(self.test_command, list) or not self.test_command
                 or not all(isinstance(arg, str) for arg in self.test_command)):
             raise DeployError("Commands must be nonempty argument arrays")
-        if (self.install_mode not in ("requirements", "lock-or-pyproject")
+        if (self.install_mode not in ("requirements", "lock", "lock-or-pyproject")
                 or not isinstance(self.app_install, bool)
                 or (self.install_mode == "lock-or-pyproject" and not self.app_install)):
             raise DeployError("Invalid install mode (lock-or-pyproject requires app_install)")
+        if self.require_hashes is None:
+            self.require_hashes = self.install_mode == "lock"
+        if not isinstance(self.require_hashes, bool) or not isinstance(self.only_binary, bool):
+            raise DeployError("Invalid dependency verification settings")
+        if self.require_hashes and self.install_mode != "lock":
+            raise DeployError("require_hashes requires install_mode 'lock'")
         if (not isinstance(self.requirements, list)
-                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+\.txt", str(name)) for name in self.requirements)
-                or not re.fullmatch(r"[A-Za-z0-9_.-]+", str(self.lock_file))
+                or (self.install_mode == "requirements" and not self.requirements)
+                or not all(isinstance(name, str) and FILENAME.fullmatch(name) and name.endswith(".txt")
+                           for name in self.requirements)
+                or not isinstance(self.lock_file, str) or not FILENAME.fullmatch(self.lock_file)
+                or not isinstance(self.lock_files, list)
+                or not all(isinstance(name, str) and FILENAME.fullmatch(name) for name in self.lock_files)
+                or len(set(self.lock_files)) != len(self.lock_files)
                 or not isinstance(self.pyproject_extras, list)
-                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", str(name)) for name in self.pyproject_extras)):
+                or not all(isinstance(name, str) and FILENAME.fullmatch(name)
+                           for name in self.pyproject_extras)):
             raise DeployError("Invalid requirements filenames")
         if not re.fullmatch(r"(\d+\.\d+)?", str(self.python_min)):
             raise DeployError("Invalid minimum Python version")
@@ -826,10 +864,25 @@ class Controller:
         self.build_session.unlink()
         fsync_dir(self.root)
 
+    def manifests(self):
+        return self.c.locks() if self.c.install_mode == "lock" else self.c.requirements
+
+    def pip_options(self):
+        options = []
+        if self.c.require_hashes:
+            options.append("--require-hashes")
+        if self.c.install_mode == "lock":
+            options.append("--no-deps")
+        if self.c.only_binary:
+            options.append("--only-binary=:all:")
+        return options
+
     def requirements_equal(self, left, right):
-        for name in self.c.requirements:
+        for name in self.manifests():
             a, b = left / name, right / name
-            if not a.is_file() or not b.is_file() or a.read_bytes() != b.read_bytes():
+            if a.is_symlink() or b.is_symlink() or not a.is_file() or not b.is_file():
+                return False
+            if a.read_bytes() != b.read_bytes():
                 return False
         return True
 
@@ -850,11 +903,61 @@ class Controller:
             raise DeployError(f"Invalid {what} requirement specifiers")
         return values
 
+    def parse_lock(self, name, data):
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DeployError(f"Invalid UTF-8 in lock file {name}") from exc
+        entries, current = [], []
+        for raw in text.splitlines():
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].rstrip()
+            if code.endswith("\\"):
+                current.append(code[:-1].strip())
+            else:
+                current.append(code.strip())
+                entry = " ".join(part for part in current if part)
+                if entry:
+                    entries.append(entry)
+                current = []
+        if current:
+            raise DeployError(f"Dangling line continuation in lock file {name}")
+        if self.c.require_hashes and not entries:
+            raise DeployError(f"Lock file {name} has no pinned requirements")
+        packages = set()
+        hash_opt = SHA256_HASH if self.c.require_hashes else ANY_HASH
+        for entry in entries:
+            try:
+                tokens = shlex.split(entry)
+            except ValueError as exc:
+                raise DeployError(f"Malformed entry in lock file {name}") from exc
+            if not tokens or tokens[0].startswith("-"):
+                raise DeployError(f"Invalid lock file requirement specifiers in {name}")
+            first_opt = next((i for i, tok in enumerate(tokens) if tok.startswith("-")), len(tokens))
+            spec_tokens, opt_tokens = tokens[:first_opt], tokens[first_opt:]
+            spec = " ".join(spec_tokens)
+            if len(spec) > 300 or "@" in spec or "://" in spec:
+                raise DeployError(f"Invalid lock file requirement specifiers in {name}")
+            if len(spec_tokens) > 1 and ";" not in spec:
+                raise DeployError(f"Invalid lock file requirement specifiers in {name}")
+            if any(not hash_opt.fullmatch(tok) for tok in opt_tokens):
+                raise DeployError(f"Disallowed pip option in lock file {name}")
+            head = spec.split(";", 1)[0].strip()
+            if self.c.require_hashes and (not PINNED_REQ.fullmatch(head) or not opt_tokens):
+                raise DeployError(f"Lock file {name} must pin == versions with --hash=sha256:...")
+            packages.add(normalize_pkg(head))
+        return packages
+
     def dependency_inputs(self, target):
-        """Files to install into the shared dependency venv, generated inputs, and their content key."""
+        """Files to install into the dependency/runtime venv, generated inputs, and their content key."""
         major, minor, machine = self.python_version()
-        digest = hashlib.sha256(f"{major}.{minor} {machine} {self.c.install_mode}\n".encode())
+        options = " ".join(self.pip_options())
+        header = f"{major}.{minor} {machine} {self.c.install_mode}" + (f" {options}" if options else "")
+        digest = hashlib.sha256((header + "\n").encode())
         files, inputs = [], {}
+        locked_packages = set()
 
         def add(name, data):
             digest.update(f"{name} {len(data)}\n".encode() + data)
@@ -867,28 +970,51 @@ class Controller:
                     raise DeployError(f"Missing requirements file {name}")
                 add(name, path.read_bytes())
                 files.append("{source}/" + name)
-        elif (target / self.c.lock_file).is_file() and not (target / self.c.lock_file).is_symlink():
-            data = (target / self.c.lock_file).read_bytes()
-            lines = [line.split("#", 1)[0].strip()
-                     for line in data.decode(errors="replace").replace("\\\n", " ").splitlines()]
-            self.specs([line for line in lines if line], "lock file")
-            add(self.c.lock_file, data)
-            files.append("{source}/" + self.c.lock_file)
+        elif self.c.install_mode == "lock":
+            for name in self.c.locks():
+                path = target / name
+                if path.is_symlink() or not path.is_file():
+                    raise DeployError(f"Missing lock file {name}")
+                data = path.read_bytes()
+                locked_packages |= self.parse_lock(name, data)
+                add(name, data)
+                files.append("{source}/" + name)
         else:
-            table = (project or {}).get("project", {})
-            if not project or "dependencies" in table.get("dynamic", []):
-                raise DeployError("No lock file and no static pyproject dependencies")
-            specs = list(self.specs(table.get("dependencies", []), "project"))
-            optional = table.get("optional-dependencies", {})
-            for extra in self.c.pyproject_extras:
-                if extra not in optional:
-                    raise DeployError(f"pyproject has no [{extra}] extra")
-                specs += self.specs(optional[extra], f"[{extra}]")
-            inputs["project.txt"] = "\n".join(specs) + "\n"
+            locks = self.c.locks()
+            present = [name for name in locks
+                       if (target / name).is_file() and not (target / name).is_symlink()]
+            if present and len(present) != len(locks):
+                missing = next(name for name in locks if name not in present)
+                raise DeployError(f"Missing lock file {missing}")
+            if present:
+                for name in locks:
+                    data = (target / name).read_bytes()
+                    locked_packages |= self.parse_lock(name, data)
+                    add(name, data)
+                    files.append("{source}/" + name)
+            else:
+                table = (project or {}).get("project", {})
+                if not project or "dependencies" in table.get("dynamic", []):
+                    raise DeployError("No lock file and no static pyproject dependencies")
+                specs = list(self.specs(table.get("dependencies", []), "project"))
+                optional = table.get("optional-dependencies", {})
+                for extra in self.c.pyproject_extras:
+                    if extra not in optional:
+                        raise DeployError(f"pyproject has no [{extra}] extra")
+                    specs += self.specs(optional[extra], f"[{extra}]")
+                inputs["project.txt"] = "\n".join(specs) + "\n"
         if self.c.app_install:
             # --no-build-isolation needs the build backend inside the dependency layer.
-            build = (project or {}).get("build-system", {}).get("requires", ["setuptools>=40.8.0"])
-            inputs["build.txt"] = "\n".join(self.specs(build, "build-system")) + "\n"
+            build = self.specs(
+                (project or {}).get("build-system", {}).get("requires", ["setuptools>=40.8.0"]),
+                "build-system")
+            if self.c.require_hashes:
+                missing = sorted({normalize_pkg(spec) for spec in build} - locked_packages)
+                if missing:
+                    raise DeployError(
+                        f"Hashed lock is missing build-system requirements: {', '.join(missing)}")
+            else:
+                inputs["build.txt"] = "\n".join(build) + "\n"
         for name in sorted(inputs):
             add(name, inputs[name].encode())
             files.append("{inputs}/" + name)
@@ -904,18 +1030,19 @@ class Controller:
 
     def environment(self, target, previous=None, previous_venv=None):
         sha = target.name
+        files, inputs, key = self.dependency_inputs(target)
+        options = self.pip_options()
         if not self.c.app_install:
             if previous is not None and self.requirements_equal(previous, target):
                 return previous_venv, None
             venv = self.fresh_venv(self.venvs / sha)
             self.log(f"BUILD {sha}; permanent unprivileged venv")
             self.sandbox(["/bin/bash", "-euc", BUILD_VENV, "autodeploy-build", str(venv),
-                          *["{source}/" + name for name in self.c.requirements]],
-                         target, sha, "build", writable=venv, network=True)
+                          *options, "--", *files],
+                         target, sha, "build", writable=venv, network=True, inputs=inputs)
             sync_tree(venv)
             fsync_dir(self.venvs)
             return venv, None
-        files, inputs, key = self.dependency_inputs(target)
         deps = self.venvs / f"deps-{key}"
         if deps.exists() or deps.is_symlink():
             secure(deps, directory=True)
@@ -924,7 +1051,8 @@ class Controller:
         else:
             self.fresh_venv(deps)
             self.log(f"BUILD dependency venv deps-{key[:12]} for {sha}")
-            self.sandbox(["/bin/bash", "-euc", BUILD_VENV, "autodeploy-deps", str(deps), *files],
+            self.sandbox(["/bin/bash", "-euc", BUILD_VENV, "autodeploy-deps", str(deps),
+                          *options, "--", *files],
                          target, sha, "deps", writable=deps, network=True, inputs=inputs)
             sync_tree(deps)
             with open(deps / COMPLETE, "w") as handle:

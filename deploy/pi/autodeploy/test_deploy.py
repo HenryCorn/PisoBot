@@ -32,6 +32,7 @@ class FakeController(deploy.Controller):
         self.alerts = []
         self.healths = 0
         self.phases = []
+        self.commands = []
         self.restarted = []
 
     def properties(self, service=None):
@@ -86,6 +87,7 @@ class FakeController(deploy.Controller):
                 writable_source=False):
         self.tests.append((network, str(writable or command[0])))
         self.phases.append((phase, writable, network, writable_source, inputs))
+        self.commands.append((phase, list(command)))
         if writable is not None:
             (writable / "bin").mkdir(exist_ok=True)
             if not (writable / "bin/python").exists():
@@ -559,7 +561,11 @@ class LogAndConfigTests(unittest.TestCase):
                          health_token_file="/etc/example/env"),
                     dict(restart_after=["example.service"]),
                     dict(backup_hook=["/opt/example/releases/x/hook.sh"]),
-                    dict(install_mode="lock-or-pyproject")):
+                    dict(install_mode="lock-or-pyproject"),
+                    dict(install_mode="requirements", require_hashes=True),
+                    dict(install_mode="lock-or-pyproject", app_install=True, require_hashes=True),
+                    dict(install_mode="lock", lock_files=["dup.lock", "dup.lock"]),
+                    dict(install_mode="lock", lock_file="../evil.lock")):
             with self.subTest(bad=bad), self.assertRaises(deploy.DeployError):
                 self.controller(**bad)
         fixture = dict(root="/opt/autodeploy-test/private", service="autodeploy-fake-private.service",
@@ -599,11 +605,76 @@ class LogAndConfigTests(unittest.TestCase):
 
     def test_shipped_configs_validate_without_service_runtime_test_env(self):
         directory = pathlib.Path(__file__).resolve().parent
+        configs = {}
         for name in ("pisobot", "flightwatch"):
             config = deploy.Config(**json.loads((directory / f"{name}.conf").read_text()))
             config.validate()
+            configs[name] = config
         # STORAGE=local in the sandbox changed import-time config and broke 3+ app tests.
         self.assertNotIn("STORAGE", json.loads((directory / "pisobot.conf").read_text())["test_env"])
+        self.assertEqual(configs["pisobot"].install_mode, "lock")
+        self.assertEqual(configs["pisobot"].locks(), ["requirements.lock", "requirements-extract.lock"])
+        self.assertTrue(configs["pisobot"].require_hashes)
+        self.assertTrue(configs["pisobot"].only_binary)
+        self.assertEqual(configs["flightwatch"].install_mode, "lock-or-pyproject")
+        self.assertFalse(configs["flightwatch"].require_hashes)
+
+    def test_repository_locks_match_direct_requirements_and_controller_rules(self):
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        directory = pathlib.Path(__file__).resolve().parent
+        config = deploy.Config(**json.loads((directory / "pisobot.conf").read_text()))
+        config.validate()
+        controller = deploy.Controller(config)
+        with mock.patch.object(controller, "python_version", return_value=(3, 13, "aarch64")):
+            files, inputs, _ = controller.dependency_inputs(repo)
+        self.assertEqual(files, ["{source}/requirements.lock", "{source}/requirements-extract.lock"])
+        self.assertEqual(inputs, {})
+        self.assertEqual(controller.pip_options(),
+                         ["--require-hashes", "--no-deps", "--only-binary=:all:"])
+
+        def parse_manifest(path):
+            reqs = {}
+            for raw in path.read_text().splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if ">=" in line:
+                    pkg, minimum = line.split(">=", 1)
+                    reqs[deploy.normalize_pkg(pkg)] = tuple(int(x) for x in minimum.split("."))
+                else:
+                    reqs[deploy.normalize_pkg(line)] = ()
+            return reqs
+
+        def parse_pins(path):
+            pins, current = {}, []
+            for raw in path.read_text().splitlines():
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.endswith("\\"):
+                    current.append(stripped[:-1].strip())
+                else:
+                    current.append(stripped)
+                    tokens = " ".join(current).split()
+                    pkg, version = tokens[0].split("==", 1)
+                    pins[deploy.normalize_pkg(pkg)] = (version, tuple(tokens[1:]))
+                    current = []
+            return pins
+
+        base_reqs = parse_manifest(repo / "requirements.txt")
+        ext_reqs = parse_manifest(repo / "requirements-extract.txt")
+        base_pins = parse_pins(repo / "requirements.lock")
+        ext_pins = parse_pins(repo / "requirements-extract.lock")
+        for pkg, minimum in base_reqs.items():
+            self.assertIn(pkg, base_pins)
+            if minimum:
+                actual = tuple(int(x) for x in base_pins[pkg][0].split(".")[:len(minimum)])
+                self.assertGreaterEqual(actual, minimum)
+        for pkg in ext_reqs:
+            self.assertIn(pkg, ext_pins)
+        for shared in set(base_pins) & set(ext_pins):
+            self.assertEqual(base_pins[shared], ext_pins[shared],
+                             f"Shared package {shared} diverges across lock files")
 
     def test_ssh_git_environment_and_tolerant_ls_remote(self):
         controller = self.controller(repo_url="git@github.com:Owner/app.git",
@@ -620,6 +691,150 @@ class LogAndConfigTests(unittest.TestCase):
                                return_value=f"Warning: noise\n{sha}\trefs/heads/main\n") as command:
             self.assertEqual(controller.head(), sha)
         self.assertEqual(command.call_args.kwargs["env"]["GIT_SSH_COMMAND"], env["GIT_SSH_COMMAND"])
+
+
+HASH_A = "a" * 64
+HASH_B = "b" * 64
+HASH_C = "c" * 64
+
+
+class LockInstallTests(TransactionBase):
+    extra = {
+        "install_mode": "lock",
+        "lock_files": ["requirements.lock", "requirements-extract.lock"],
+        "require_hashes": True,
+        "only_binary": True,
+    }
+
+    def setUp(self):
+        super().setUp()
+        # Adopt hashed locks on baseline too so unchanged-lock reuse can be observed cleanly.
+        self.write_locks(f"requests==2.34.2 --hash=sha256:{HASH_A}\n",
+                         f"anthropic==2.18.0 --hash=sha256:{HASH_B}\n")
+        self.old = git(self.source, "rev-parse", "HEAD")
+        self.adopt_baseline()
+        self.new = self.commit()
+
+    def write_locks(self, main_lock, extract_lock):
+        for path, value in ((self.source / "requirements.lock", main_lock),
+                            (self.source / "requirements-extract.lock", extract_lock)):
+            path.unlink(missing_ok=True) if value is None else path.write_text(value)
+        git(self.source, "add", "-A")
+        git(self.source, "commit", "-m", "update locks")
+        return git(self.source, "rev-parse", "HEAD")
+
+    def test_unchanged_locks_reuse_venv_and_changed_lock_builds_with_hash_flags(self):
+        self.controller.run()
+        self.assertEqual(self.controller.selected()[0].name, self.new)
+        self.assertEqual(self.controller.selected()[1], self.root / "venv")
+        self.assertFalse(any(phase == "build" for phase, _ in self.controller.commands))
+
+        self.controller.commands.clear()
+        changed = self.write_locks(f"requests==2.34.2 --hash=sha256:{HASH_A}\n",
+                                   f"anthropic==2.18.1 \\\n    --hash=sha256:{HASH_C}\n")
+        self.controller.run()
+        self.assertEqual(self.controller.selected()[1], self.controller.venvs / changed)
+        build_cmds = [cmd for phase, cmd in self.controller.commands if phase == "build"]
+        self.assertEqual(len(build_cmds), 1)
+        tail = build_cmds[0][5:]
+        self.assertEqual(tail, [
+            "--require-hashes", "--no-deps", "--only-binary=:all:", "--",
+            "{source}/requirements.lock", "{source}/requirements-extract.lock",
+        ])
+
+    def test_missing_or_malformed_lock_refuses_build(self):
+        self.write_locks(f"requests==2.34.2 --hash=sha256:{HASH_A}\n", None)
+        with self.assertRaisesRegex(deploy.DeployError, "Missing lock file requirements-extract.lock"):
+            self.controller.run()
+        self.assertEqual(self.controller.selected()[0].name, self.old)
+
+        for bad in (
+            "# empty lock\n",
+            "requests==2.34.2\n",
+            f"requests>=2.31 --hash=sha256:{HASH_A}\n",
+            f"requests==2.34.2 --hash=md5:{HASH_A[:32]}\n",
+            f"requests @ https://evil.example/r.whl --hash=sha256:{HASH_A}\n",
+            f"--index-url https://evil.example/simple\nrequests==2.34.2 --hash=sha256:{HASH_A}\n",
+            f"requests==2.34.2 --extra-index-url https://evil.example --hash=sha256:{HASH_A}\n",
+            f"requests==2.34.2 --hash=sha256:{HASH_A} extra==1.0\n",
+            f"requests==2.34.2 \\\n    --hash=sha256:{HASH_A} \\\n",
+        ):
+            with self.subTest(bad=bad):
+                self.write_locks(bad, f"anthropic==2.18.0 --hash=sha256:{HASH_B}\n")
+                with self.assertRaises(deploy.DeployError):
+                    self.controller.run()
+                self.assertEqual(self.controller.selected()[0].name, self.old)
+
+    def test_layered_lock_mode_supports_unhashed_and_enforces_hashed_build_backend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = pathlib.Path(directory)
+            (target / "pyproject.toml").write_text(PYPROJECT)
+            unhashed_cfg = deploy.Config(
+                name="example", repository="example/app", repo_url="https://github.com/example/app.git",
+                service="example.service", root="/opt/example", state_dir="/var/lib/example",
+                env_file="/etc/example/env", build_user="nobody", test_command=["{python}"],
+                install_mode="lock", lock_file="requirements.lock",
+                require_hashes=False, only_binary=False, app_install=True)
+            unhashed_cfg.validate()
+            unhashed = FakeController(unhashed_cfg)
+            with self.assertRaisesRegex(deploy.DeployError, "Missing lock file requirements.lock"):
+                unhashed.dependency_inputs(target)
+            (target / "requirements.lock").write_text("httpx==0.28.1\n")
+            files, inputs, unhashed_key = unhashed.dependency_inputs(target)
+            self.assertEqual(files, ["{source}/requirements.lock", "{inputs}/build.txt"])
+            self.assertEqual(inputs, {"build.txt": "setuptools>=68\n"})
+            self.assertEqual(unhashed.pip_options(), ["--no-deps"])
+
+            hashed_cfg = dataclasses.replace(unhashed_cfg, require_hashes=True)
+            hashed_cfg.validate()
+            hashed = FakeController(hashed_cfg)
+            with self.assertRaises(deploy.DeployError):
+                hashed.dependency_inputs(target)
+            (target / "requirements.lock").write_text(f"httpx==0.28.1 --hash=sha256:{HASH_A}\n")
+            with self.assertRaisesRegex(deploy.DeployError, "missing build-system requirements: setuptools"):
+                hashed.dependency_inputs(target)
+            (target / "requirements.lock").write_text(
+                f"httpx==0.28.1 --hash=sha256:{HASH_A}\nsetuptools==75.0.0 --hash=sha256:{HASH_B}\n")
+            files, inputs, hashed_key = hashed.dependency_inputs(target)
+            self.assertEqual(files, ["{source}/requirements.lock"])
+            self.assertEqual(inputs, {})
+            self.assertEqual(hashed.pip_options(), ["--require-hashes", "--no-deps"])
+            self.assertNotEqual(unhashed_key, hashed_key)
+
+    def test_build_venv_script_forwards_pip_options_and_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            log = base / "calls.jsonl"
+            fake_vpy_body = (
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"with open({str(log)!r}, 'a') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            )
+            fake_sys_py = base / "sys-python3"
+            fake_sys_py.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "assert sys.argv[1:3] == ['-m', 'venv']\n"
+                "venv = pathlib.Path(sys.argv[3])\n"
+                "(venv / 'bin').mkdir(parents=True, exist_ok=True)\n"
+                "vpy = venv / 'bin/python'\n"
+                f"vpy.write_text({fake_vpy_body!r})\n"
+                "vpy.chmod(0o755)\n"
+            )
+            fake_sys_py.chmod(0o755)
+            script = deploy.BUILD_VENV.replace("/usr/bin/python3", str(fake_sys_py))
+            venv = base / "venv"
+            subprocess.run(
+                ["/bin/bash", "-euc", script, "autodeploy-build", str(venv),
+                 "--require-hashes", "--no-deps", "--only-binary=:all:", "--", "/src/a.lock", "/src/b.lock"],
+                check=True)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(calls, [
+                ["-m", "pip", "install", "--no-input", "--require-hashes", "--no-deps",
+                 "--only-binary=:all:", "-r", "/src/a.lock", "-r", "/src/b.lock"],
+                ["-m", "pip", "check"],
+            ])
 
 
 class HttpHealthTests(unittest.TestCase):

@@ -203,9 +203,10 @@ Provisioning creates:
 | `/var/lib/pisobot`, including user directories | pisobot:pisobot, 700 |
 | State files after import | pisobot:pisobot, 600 |
 
-It runs the auto-deployer's `bootstrap`: `requirements.txt` and
-`requirements-extract.txt` go into a **Python 3.13 venv** (Debian 13 only) built
-as `pisobot-build` with `pip check`, the full app suite runs in the isolated
+It runs the auto-deployer's `bootstrap`: `requirements.lock` and
+`requirements-extract.lock` go into a **Python 3.13 venv** (Debian 13 only) built
+as `pisobot-build` with `--require-hashes --no-deps --only-binary=:all:` and
+`pip check`, the full app suite runs in the isolated
 sandbox, and provisioning then encodes/decodes JPEG and PNG **as `pisobot`**. A
 missing wheel/codec is a hard failure, not a silently incomplete install.
 

@@ -176,8 +176,8 @@ fi
 [[ "$(readlink -- "$APP")" == "/opt/pisobot/releases/$RELEASE" && -L "$VENV" ]] ||
     die "The deployer did not select release $RELEASE."
 [[ "$(git -c "safe.directory=$APP" -C "$APP" rev-parse HEAD)" == "$RELEASE" ]] || die "Release HEAD does not match."
-[[ -f "$APP/requirements.txt" && -f "$APP/deploy/vps/pisobot-watch.service" ]] ||
-    die "Release is not a PisoBot checkout."
+[[ -f "$APP/requirements.lock" && -f "$APP/requirements-extract.lock" && -f "$APP/deploy/vps/pisobot-watch.service" ]] ||
+    die "Release is not a locked PisoBot checkout."
 # The deployer already ran pip check and the isolated suite; never run the app venv as root.
 cd -- "$APP"
 runuser -u pisobot -- "$VENV/bin/python" - <<'PY'
