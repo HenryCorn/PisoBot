@@ -1,15 +1,19 @@
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from requests import ConnectionError
+from requests import ConnectionError, HTTPError
 
-from pisobot import cache, config, d1, main, telegram, watch
+from pisobot import archive, cache, config, d1, main, net, sweep, telegram, users, waf, watch
 from pisobot.models import Listing
+from pisobot.sources import openrent
+from tests.test_openrent import _http_response, card, detail_html, index_html, index_row
 
 
 def home(i=1, cost=1500):
@@ -340,6 +344,176 @@ class WatchTests(unittest.TestCase):
                 self.assertRaises(SystemExit) as error:
             main.main()
         self.assertEqual(error.exception.code, 2)
+
+    def test_dec9_downtime_repro_stale_openrent_token_and_sweep_deadline(self):
+        """Reproduces the 2026-12-09 15:39:38 RuntimeError after 9 days of downtime:
+        1) When [orent] fails during fetch_sources, Watcher.cycle() still runs healthy rm/otmr
+           alerts and sweep.step() (including a slice deadline deferring 'matches to alert: 1'),
+           then raises RuntimeError naming fetch_sources[orent] instead of an opaque error.
+        2) With reactive WAF minting, a 9-day-old cached orent_waf token when OpenRent serves
+           plain HTTP 200 succeeds with zero Chromium launches and completes the cycle cleanly."""
+        with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "100", "FETCH_CHAIN": "plain",
+                                     "FETCH_MIN_GAP_S": "0", "OPENRENT_WAF_BROWSER": "1"}):
+            # Seed baseline so subsequent cycles run in live watch mode (like raspicuatro on Dec 9).
+            with patch.object(main.SOURCES["otmr"], "fetch", return_value=[home(10)]), \
+                    patch.object(main.SOURCES["orent"], "fetch", return_value=[]):
+                watch.Watcher(["rm", "otmr", "orent"]).cycle()
+            self.send.reset_mock()
+
+            # Seed sweep baseline so sweep.judge alerts live (not baseline-quiet), matching raspicuatro on Dec 9.
+            owner = users.owner()
+            with users.use(owner), users.criteria(owner.params):
+                settings = main.settings_key(owner)
+                sweep._put_meta("sweep_base:rm", settings)
+                sweep._put_meta("sweep_base_generation:rm", 1)
+
+            expired = [False]
+
+            def fake_passes_basic(listing, *args, **kwargs):
+                if listing.monthly_cost is None:
+                    listing.monthly_cost = listing.rent or 1420
+                if listing.id == "99" and kwargs.get("stage") == "details":
+                    expired[0] = True  # details stage finishes just past source_deadline, right before to_send!
+                return None
+
+            def fake_passes_area(listing, *args, **kwargs):
+                if listing.travel_minutes is None:
+                    listing.travel_minutes = 20
+                if listing.crime_score is None:
+                    listing.crime_score = 30
+                return None
+
+            def fake_crawl(source, people, *args, **kwargs):
+                if source == "rm":
+                    sid = archive.start_sweep("rm", sweep.scope_for(people), {})
+                    archive.upsert([home(99, cost=1420)], "sweep", sid)
+                    archive.finish_sweep(sid, True, "")
+
+            # Part A: Prove why Dec 9 raised RuntimeError after healthy rm/otmr sweep funnels + 'matches to alert: 1'.
+            out = io.StringIO()
+            with patch.object(config, "DEEP_SWEEP_HOURS", 12), \
+                    patch.object(main, "passes_basic", side_effect=fake_passes_basic), \
+                    patch.object(main, "passes_area", side_effect=fake_passes_area), \
+                    patch.object(main.SOURCES["rm"], "fetch", return_value=[home(1), home(2)]), \
+                    patch.object(main.SOURCES["otmr"], "fetch", return_value=[home(10)]), \
+                    patch.object(main.SOURCES["orent"], "fetch",
+                                 side_effect=net.FetchBlocked("OpenRent WAF token mint timed out after 35.0s")), \
+                    patch.object(sweep, "crawl", side_effect=fake_crawl), \
+                    patch.object(sweep, "notify_unseen", return_value={"complete": True, "errors": [], "stages": []}), \
+                    patch("sys.stdout", out):
+                watcher = watch.Watcher(["rm", "otmr", "orent"])
+                orig_judge = sweep.judge
+                with patch.object(sweep, "judge",
+                                  side_effect=lambda person, sources, seconds, stop_event=None, verbose=False, _clock=None, **kw:
+                                  orig_judge(person, ["rm"], 5.0, stop_event, verbose,
+                                             lambda: 10.0 if expired[0] else 0.0, **kw)):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        watcher.cycle()
+
+            # Head poll sent rm:2, sweep deferred rm:99 cleanly at slice deadline, and RuntimeError names orent!
+            self.assertEqual([c.args[0].key for c in self.send.call_args_list], ["rm:2"])
+            self.assertIn("matches to alert: 1", out.getvalue())
+            self.assertIn("slice deadline reached; deferred 1 alert(s) to next cycle", out.getvalue())
+            self.assertIn("fetch_sources[orent]", str(ctx.exception))
+            self.assertIn("OpenRent WAF token mint timed out after 35.0s", str(ctx.exception))
+
+            # Part B: Prove the fix — 9-day-old orent_waf token + plain HTTP 200 OpenRent completes with 0 browser launches.
+            self.send.reset_mock()
+            waf.reset_state()
+            net._hosts.clear()
+            base = 1_800_000_000.0
+            cache.put("orent_waf", "token", {"token": "9-day-old-token", "minted_at": base})
+
+            def fake_orent_http(url, **kwargs):
+                if "propertiesbyid" in url:
+                    return _http_response(200, json.dumps([card(700001)]), url=url)
+                if url.rstrip("/").endswith("/700001"):
+                    return _http_response(200, detail_html(700001), url=url)
+                return _http_response(200, index_html([index_row(700001)]), url=url)
+
+            with patch.object(config, "DEEP_SWEEP_HOURS", 12), \
+                    patch.object(main, "passes_basic", side_effect=fake_passes_basic), \
+                    patch.object(main, "passes_area", side_effect=fake_passes_area), \
+                    patch.object(waf.time, "time", return_value=base + 9 * 86400), \
+                    patch.object(subprocess, "Popen") as popen, \
+                    patch.object(net.session, "get", side_effect=fake_orent_http), \
+                    patch.object(main.SOURCES["rm"], "fetch", return_value=[home(1), home(2)]), \
+                    patch.object(main.SOURCES["otmr"], "fetch", return_value=[home(10)]), \
+                    patch.object(sweep, "crawl"), \
+                    patch.object(sweep, "notify_unseen", return_value={"complete": True, "errors": [], "stages": []}), \
+                    patch.object(main.SOURCES["rm"], "refine", return_value=True):
+                totals = watch.Watcher(["rm", "otmr", "orent"]).cycle()
+
+            popen.assert_not_called()
+            self.assertTrue(totals["complete"])
+            # Both the new OpenRent match and the previously deadline-deferred rm:99 sweep match are delivered!
+            self.assertEqual({c.args[0].key for c in self.send.call_args_list}, {"orent:700001", "rm:99"})
+
+    def test_serve_and_sanitizer_report_all_failing_stages_without_leaking_secrets(self):
+        bot_secret = "987654:SUPER_SECRET_BOT_TOKEN"
+        tfl_secret = "TFL_SECRET_KEY_VALUE"
+        hc_url = "https://hc-ping.com/8f4e2b91-secret-webhook-slug"
+        decodo_secret = "DECODO_BEARER_SECRET"
+        ant_secret = "sk-ant-api03-TOPSECRET999"
+
+        with patch.dict(os.environ, {
+            "TELEGRAM_CHAT_ID": "100",
+            "TELEGRAM_BOT_TOKEN": bot_secret,
+            "TFL_APP_KEY": tfl_secret,
+            "HEALTHCHECK_URL": hc_url,
+            "DECODO_AUTH_TOKEN": decodo_secret,
+            "ANTHROPIC_API_KEY": ant_secret,
+        }):
+            # Direct sanitizer checks across every secret vector.
+            samples = [
+                RuntimeError(f"Telegram sendPhoto failed (400): Bad Request: invalid photo {bot_secret}"),
+                ConnectionError(f"HTTPSConnectionPool(host='api.telegram.org'): /bot{bot_secret}/sendMessage"),
+                HTTPError(f"500 for https://api.tfl.gov.uk/Journey/JourneyResults/A/to/B?app_key={tfl_secret}"),
+                HTTPError(f"502 for {hc_url}"),
+                RuntimeError(f"Authorization: Bearer {decodo_secret} key={ant_secret}"),
+            ]
+            for err in samples:
+                cleaned = net.sanitize_error(err)
+                for secret in (bot_secret, tfl_secret, "8f4e2b91-secret-webhook-slug", decodo_secret, ant_secret):
+                    self.assertNotIn(secret, cleaned)
+
+            # Multi-stage failure in Watcher.serve(): source failure + delivery failure + sweep failure all logged,
+            # one failing stage does not hide the others, and zero secrets appear in logs.
+            self.watcher.cycle()
+            stop = threading.Event()
+
+            def run_one_cycle_poll(request_run, stop_evt):
+                stop_evt.wait(timeout=5)
+
+            def fail_send(listing, reason):
+                raise RuntimeError(f"Telegram sendPhoto failed (400): can't parse entities {bot_secret}")
+
+            with patch.object(config, "DEEP_SWEEP_HOURS", 12), \
+                    patch.object(main.SOURCES["rm"], "fetch", return_value=[home(1), home(2)]), \
+                    patch.object(main.SOURCES["orent"], "fetch",
+                                 side_effect=HTTPError(f"503 for https://www.openrent.co.uk/properties-to-rent/oxford-circus?token={tfl_secret}")), \
+                    patch.object(telegram, "send_listing", side_effect=fail_send), \
+                    patch.object(sweep, "crawl", side_effect=HTTPError(f"502 for {hc_url}")), \
+                    patch.object(sweep, "notify_unseen", return_value={"complete": True, "errors": [], "stages": []}), \
+                    patch.object(sweep, "judge", return_value={}), \
+                    self.assertLogs("pisobot", level="ERROR") as logs:
+                watcher = watch.Watcher(["rm", "orent"])
+                orig_failed = watcher._failed
+
+                def stop_after_failure():
+                    orig_failed()
+                    stop.set()
+
+                with patch.object(watcher, "_failed", side_effect=stop_after_failure):
+                    watcher.serve(stop, run_one_cycle_poll)
+
+            joined = "\n".join(logs.output)
+            self.assertIn("fetch_sources[orent]", joined)
+            self.assertIn("alert_delivery[100]", joined)
+            self.assertIn("sweep_crawl[rm]", joined)
+            self.assertIn("invalid_html", joined)
+            for secret in (bot_secret, tfl_secret, "8f4e2b91-secret-webhook-slug", decodo_secret, ant_secret):
+                self.assertNotIn(secret, joined)
 
 
 if __name__ == "__main__":

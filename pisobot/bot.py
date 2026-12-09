@@ -1177,9 +1177,10 @@ class Handler:
             try:
                 with users.use(person):
                     self._tick_person(person.chat_id or self.chat_id, at)
-            except Exception:
+            except Exception as ex:
                 # Never log details: HTTP errors can disclose the bot token.
-                LOG.warning("Pipeline reminders failed for one person; retrying next tick")
+                LOG.warning("Pipeline reminders failed for one person (%s); retrying next tick",
+                            type(ex).__name__)
 
     def _tick_person(self, chat_id, at):
         quiet = _quiet(at)
@@ -1228,8 +1229,8 @@ def poll(request_run, stop_event):
                 next_tick = time.monotonic() + TICK_SECONDS
                 try:
                     handler.tick()
-                except Exception:
-                    LOG.warning("Pipeline reminders failed; retrying next tick")
+                except Exception as ex:
+                    LOG.warning("Pipeline reminders failed (%s); retrying next tick", type(ex).__name__)
             try:
                 updates = client.call("getUpdates", offset=offset, timeout=POLL_TIMEOUT,
                                       allowed_updates=["message", "callback_query"])

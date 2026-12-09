@@ -437,11 +437,37 @@ class OpenRentWafTests(unittest.TestCase):
                 waf.page("https://other.example/x")
             mint.assert_not_called()
 
+    def test_stale_token_after_downtime_succeeds_via_plain_http_without_spawning_browser(self):
+        os.environ["OPENRENT_WAF_BROWSER"] = "1"
+        base = 1_800_000_000.0
+        cache.put("orent_waf", "token", {"token": "9-day-old-tok", "minted_at": base})
+        cache.save()
+        seen_cookies = []
+
+        def fake_get(url, **kwargs):
+            seen_cookies.append({c.name: c.value for c in net.session.cookies})
+            if "propertiesbyid" in url:
+                return _http_response(200, json.dumps([card(700001)]), url=url)
+            return _http_response(200, index_html([index_row(700001)]), url=url)
+
+        with patch.object(waf.time, "time", return_value=base + 9 * 86400), \
+                patch.object(subprocess, "Popen") as popen, \
+                patch.object(waf, "mint_token") as mint, \
+                patch.object(net.session, "get", side_effect=fake_get):
+            homes = openrent.fetch()
+        self.assertEqual([h.id for h in homes], ["700001"])
+        popen.assert_not_called()
+        mint.assert_not_called()
+        self.assertNotIn("aws-waf-token", seen_cookies[0])
+        self.assertIsNone(cache.get("orent_waf", "token"))
+
     def test_stale_token_mints_once_persists_to_disk_and_reuses_for_batch(self):
         os.environ["OPENRENT_WAF_BROWSER"] = "1"
         base = 1_800_000_000.0
         cache.put("orent_waf", "token", {"token": "old-tok", "minted_at": base})
+        challenge = _http_response(202, "", {"x-amzn-waf-action": "challenge"})
         responses = [
+            challenge,
             _http_response(200, index_html([index_row(700001)])),
             _http_response(200, json.dumps([card(700001)]), url="https://www.openrent.co.uk/search/propertiesbyid"),
         ]
@@ -495,13 +521,13 @@ class OpenRentWafTests(unittest.TestCase):
                 patch.object(waf.time, "monotonic", return_value=100.0), \
                 patch.object(net.time, "monotonic", return_value=100.0), \
                 patch.object(waf, "mint_token", return_value="rejected-tok") as mint, \
-                patch.object(net.session, "get", side_effect=[challenge, challenge]) as get, \
+                patch.object(net.session, "get", side_effect=[challenge, challenge, challenge]) as get, \
                 patch("sys.stderr", new_callable=io.StringIO), \
                 patch("sys.stdout", new_callable=io.StringIO):
             got, failures = main.fetch_sources(["orent"])
             self.assertEqual((got, failures), ([], ["orent"]))
             mint.assert_called_once()
-            self.assertEqual(get.call_count, 1)
+            self.assertEqual(get.call_count, 2)
             self.assertEqual(net._hosts["www.openrent.co.uk"].cooldown, 400.0)
             self.assertIsNone(cache.get("orent_waf", "token"))
             # Prior cached listings untouched on loud failure.
@@ -530,7 +556,7 @@ class OpenRentWafTests(unittest.TestCase):
             self.assertEqual(net._hosts["www.openrent.co.uk"].cooldown, 500.0)
             self.assertIsNone(cache.get("orent_waf", "token"))
 
-        # 405 captcha never spawns a browser and leaves 300s host cooldown set.
+        # 405 captcha, 503 origin error, and active host cooldown never spawn a browser.
         waf.reset_state()
         net._hosts.clear()
         cache.put("orent_waf", "token", {"token": "valid-age-tok", "minted_at": 1950.0})
@@ -538,14 +564,19 @@ class OpenRentWafTests(unittest.TestCase):
         with patch.object(waf.time, "time", return_value=2000.0), \
                 patch.object(net.time, "monotonic", return_value=300.0), \
                 patch.object(waf, "mint_token") as mint, \
-                patch.object(net.session, "get", return_value=captcha):
+                patch.object(net.session, "get", return_value=captcha) as get:
+            with self.assertRaises(net.FetchBlocked):
+                openrent.fetch()
+            # Follow-up request while host cooldown is active also skips minting.
             with self.assertRaises(net.FetchBlocked):
                 openrent.fetch()
             mint.assert_not_called()
+            self.assertEqual(get.call_count, 1)
             self.assertEqual(net._hosts["www.openrent.co.uk"].cooldown, 600.0)
 
     def test_timeout_and_missing_binary_kill_process_group_clean_tmp_and_cooldown(self):
         os.environ["OPENRENT_WAF_BROWSER"] = "1"
+        challenge = _http_response(202, "", {"x-amzn-waf-action": "challenge"})
         created_dirs = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -564,7 +595,8 @@ class OpenRentWafTests(unittest.TestCase):
             clock[0] += 5.0
             return clock[0]
 
-        with patch.object(tempfile, "mkdtemp", side_effect=track_mkdtemp), \
+        with patch.object(net.session, "get", return_value=challenge), \
+                patch.object(tempfile, "mkdtemp", side_effect=track_mkdtemp), \
                 patch.object(subprocess, "Popen", return_value=proc) as popen, \
                 patch.object(os, "killpg") as killpg, \
                 patch.object(waf.time, "monotonic", side_effect=fake_monotonic), \
@@ -591,6 +623,7 @@ class OpenRentWafTests(unittest.TestCase):
             self.assertFalse(os.path.exists(created_dirs[0]))
 
             # Within 120s mint cooldown, a second fetch() does not launch Chromium again.
+            net._hosts.clear()
             clock[0] = 150.0
             with self.assertRaises(net.FetchBlocked):
                 openrent.fetch()
@@ -598,12 +631,16 @@ class OpenRentWafTests(unittest.TestCase):
 
         # Reject /usr/bin/chromium wrapper explicitly; missing binary cleans tmp and raises FetchBlocked.
         waf.reset_state()
-        with patch.dict(os.environ, {"OPENRENT_CHROMIUM_BIN": "/usr/bin/chromium"}):
+        net._hosts.clear()
+        with patch.object(net.session, "get", return_value=challenge), \
+                patch.dict(os.environ, {"OPENRENT_CHROMIUM_BIN": "/usr/bin/chromium"}):
             with self.assertRaisesRegex(net.FetchBlocked, "/usr/bin/chromium"):
                 openrent.fetch()
         waf.reset_state()
+        net._hosts.clear()
         created_dirs.clear()
-        with patch.dict(os.environ, {"OPENRENT_CHROMIUM_BIN": os.path.join(self.tmp.name, "missing-chromium")}), \
+        with patch.object(net.session, "get", return_value=challenge), \
+                patch.dict(os.environ, {"OPENRENT_CHROMIUM_BIN": os.path.join(self.tmp.name, "missing-chromium")}), \
                 patch.object(tempfile, "mkdtemp", side_effect=track_mkdtemp):
             with self.assertRaises(net.FetchBlocked):
                 openrent.fetch()
@@ -722,6 +759,91 @@ class OpenRentWafTests(unittest.TestCase):
                 deadline=waf.time.monotonic() + 0.08,
             )
         thread.join(timeout=2)
+
+        # 4) Timeout diagnostics report sanitized page URL/title and cookie names, never cookie values or query secrets.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        diag_port = srv.getsockname()[1]
+        stop_diag = threading.Event()
+
+        def diag_loop():
+            try:
+                srv.settimeout(0.2)
+                while not stop_diag.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        continue
+                    with conn:
+                        buf = bytearray()
+                        while b"\r\n\r\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        if b"\r\n\r\n" not in buf:
+                            continue
+                        key = next(
+                            line.split(":", 1)[1].strip()
+                            for line in buf.decode("latin1").split("\r\n")
+                            if line.lower().startswith("sec-websocket-key:")
+                        )
+                        accept = waf.base64.b64encode(
+                            hashlib.sha1((key + "258EA55-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                        ).decode()
+                        conn.sendall((
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                        ).encode("ascii"))
+                        _, _, payload = _ws_read_client_frame(conn)
+                        req = json.loads(payload.decode("utf-8"))
+                        if req["method"] == "Storage.getCookies":
+                            reply = {"id": req["id"], "result": {"cookies": [
+                                {"name": "__RequestVerificationToken", "value": "COOKIE_SECRET_VALUE_999",
+                                 "domain": ".www.openrent.co.uk"},
+                            ]}}
+                        else:
+                            reply = {"id": req["id"], "result": {"targetInfos": [
+                                {"type": "page",
+                                 "url": "https://www.openrent.co.uk/properties-to-rent/oxford-circus?token=QUERY_SECRET_777",
+                                 "title": "Properties To Rent in Oxford Circus | OpenRent"},
+                            ]}}
+                        conn.sendall(_ws_server_frame(0x1, json.dumps(reply).encode("utf-8")))
+            finally:
+                srv.close()
+
+        diag_thread = threading.Thread(target=diag_loop, daemon=True)
+        diag_thread.start()
+
+        def diag_popen(cmd, **kwargs):
+            user_dir = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--user-data-dir="))
+            Path(user_dir, "DevToolsActivePort").write_text(f"{diag_port}\n/devtools/browser/diag\n", encoding="utf-8")
+            proc = Mock(pid=76543, returncode=None)
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+            return proc
+
+        try:
+            with patch.object(subprocess, "Popen", side_effect=diag_popen), \
+                    patch.object(os, "killpg"), \
+                    self.assertLogs("pisobot.waf", level="WARNING") as logs:
+                with self.assertRaises(net.FetchBlocked) as ctx:
+                    waf.mint_token(timeout=0.15)
+        finally:
+            stop_diag.set()
+            diag_thread.join(timeout=2)
+
+        msg = str(ctx.exception)
+        logged = "\n".join(logs.output)
+        self.assertIn("url=https://www.openrent.co.uk/properties-to-rent/oxford-circus", msg)
+        self.assertIn("Properties To Rent in Oxford Circus", msg)
+        self.assertIn("cookies=__RequestVerificationToken", logged)
+        self.assertNotIn("COOKIE_SECRET_VALUE_999", msg)
+        self.assertNotIn("COOKIE_SECRET_VALUE_999", logged)
+        self.assertNotIn("QUERY_SECRET_777", msg)
+        self.assertNotIn("QUERY_SECRET_777", logged)
 
 
 if __name__ == "__main__":

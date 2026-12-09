@@ -17,8 +17,8 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import (archive, cache, collage, config, costs, d1, enrich, extract, intelligence, mapgen, models, places,
-               prefs, ranking, renter, rental_text, taste, telegram, tracker, users, waf)
+from . import (archive, cache, collage, config, costs, d1, enrich, extract, intelligence, mapgen, models, net,
+               places, prefs, ranking, renter, rental_text, taste, telegram, tracker, users, waf)
 from .sources import lq, nhg, onthemarket, openrent, otm_rent, rightmove, sharetobuy, spareroom, zoopla
 from .sources import detail_fields, private_rent_costs
 
@@ -317,7 +317,7 @@ def locked():
     return run_lock() if os.environ.get("STORAGE") == "local" else contextlib.nullcontext()
 
 
-def fetch_sources(selected, stop_event=None):
+def fetch_sources(selected, stop_event=None, failure_details=None):
     """Every selected portal once: (listings, failed source names)."""
     listings, failures = [], []
     for name in selected:
@@ -327,9 +327,12 @@ def fetch_sources(selected, stop_event=None):
             got = SOURCES[name].fetch()
             print(f"[{name}] {len(got)} listings")
             listings += got
-        except Exception:
+        except Exception as ex:
+            summary = net.sanitize_error(ex)
             failures.append(name)
-            print(f"[{name}] FAILED\n{traceback.format_exc()}", file=sys.stderr)
+            if isinstance(failure_details, dict):
+                failure_details[name] = summary
+            print(f"[{name}] FAILED ({summary})\n{traceback.format_exc()}", file=sys.stderr)
     return listings, failures
 
 
@@ -757,6 +760,9 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             break
         check_stop()
         if deadline is not None and clock() >= deadline:
+            deferred = len(to_send) - len(delivered)
+            if deferred > 0:
+                print(f"  (slice deadline reached; deferred {deferred} alert(s) to next cycle)")
             break
         print(f"  + [{reason}] £{l.monthly_cost:,.0f} {l.travel_minutes}min crime={l.crime_score} "
               f"{l.bedrooms}b {l.address[:60]} {l.url}")

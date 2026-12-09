@@ -207,3 +207,89 @@ def page(url, params=None, retries=3):
         except FetchBlocked:
             if index == len(tiers) - 1:
                 raise
+
+
+_SECRET_ENV_VARS = (
+    "TELEGRAM_BOT_TOKEN",
+    "TFL_APP_KEY",
+    "DECODO_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "HEALTHCHECK_URL",
+)
+_SAFE_URL_HOSTS = (
+    "openrent.co.uk",
+    "rightmove.co.uk",
+    "onthemarket.com",
+    "spareroom.co.uk",
+    "lqhomes.com",
+    "sharetobuy.com",
+    "tfl.gov.uk",
+    "police.uk",
+)
+_TELEGRAM_CATEGORIES = (
+    ("too long", "text_too_long"),
+    ("parse entities", "invalid_html"),
+    ("too many requests", "rate_limited"),
+    ("photo", "photo_rejected"),
+    ("image", "photo_rejected"),
+    ("button", "invalid_button"),
+    ("url", "invalid_url"),
+    ("unauthorized", "unauthorized"),
+    ("forbidden", "forbidden"),
+)
+
+
+def _public_url_host(host):
+    return any(host == allowed or host.endswith("." + allowed) for allowed in _SAFE_URL_HOSTS)
+
+
+def sanitize_error(error):
+    """Secret-safe 'ExcType: detail' summary; never echoes tokens, secret URLs or raw Telegram text."""
+    name = type(error).__name__
+    text = str(error or "").strip()
+    if not text:
+        return name
+    tg_api = re.match(r"Telegram (\w+) failed \((\d{3})\):", text)
+    if tg_api:
+        desc = text[tg_api.end():].lower()
+        kind = next((label for phrase, label in _TELEGRAM_CATEGORIES if phrase in desc), "api_rejected")
+        return f"{name}: Telegram {tg_api[1]} HTTP {tg_api[2]} {kind}"
+    tg_req = re.match(r"Telegram (\w+) request failed(?:\s*\((\w+)\))?", text)
+    if tg_req:
+        suffix = f" ({tg_req[2]})" if tg_req[2] else ""
+        return f"{name}: Telegram {tg_req[1]} transport failure{suffix}"
+
+    for env_name in _SECRET_ENV_VARS:
+        secret = (os.environ.get(env_name) or "").strip()
+        if secret:
+            text = text.replace(secret, "<redacted>")
+
+    def _clean_url(match):
+        raw = match.group(0)
+        trail = ""
+        while raw and raw[-1] in ".,;:)]}'\"":
+            trail = raw[-1] + trail
+            raw = raw[:-1]
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        if not host:
+            return "<redacted-url>" + trail
+        if not _public_url_host(host):
+            return f"{parts.scheme}://{host}/<redacted>" + trail
+        path = re.sub(r"/bot[^/?#]+", "/bot<redacted>", parts.path or "")
+        return f"{parts.scheme}://{host}{path}" + trail
+
+    text = re.sub(r"https?://[^\s<>]+", _clean_url, text)
+    text = re.sub(r"/bot[^/\s)'\"?]+", "/bot<redacted>", text)
+    text = re.sub(r"\?[A-Za-z0-9_%.-]+=[^\s)'\"]*", "", text)
+    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer <redacted>", text)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = re.sub(r"\bbot\d+:[A-Za-z0-9_-]+\b", "<redacted>", text)
+    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = re.sub(r"(?i)\b(token|api[_-]?key|secret|password|authorization)\s*[=:]\s*\S+",
+                  r"\1=<redacted>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > 240:
+        text = text[:237] + "..."
+    return f"{name}: {text}" if text else name
