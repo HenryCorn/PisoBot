@@ -520,27 +520,29 @@ class ServiceGuardTests(Base):
             "case \"$4\" in\n"
             "LoadState) echo \"$FAKE_LOAD\" ;;\n"
             "ActiveState) echo \"$FAKE_ACTIVE\" ;;\n"
+            "MainPID) echo \"$FAKE_PID\" ;;\n"
             "UnitFileState) echo \"$FAKE_UNIT\" ;;\n"
             "*) exit 99 ;;\nesac\n"
         )
         stub.chmod(0o700)
         cases = (
-            ("loaded", "inactive", "disabled", "fenced", True),
-            ("masked", "inactive", "masked", "fenced", True),
-            ("loaded", "failed", "disabled", "fenced", True),
-            ("loaded", "active", "disabled", "fenced", False),
-            ("loaded", "inactive", "enabled", "fenced", False),
-            ("loaded", "inactive", "static", "fenced", False),
-            ("not-found", "inactive", "disabled", "fenced", False),
-            ("masked", "inactive", "masked", "disabled", False),
+            ("loaded", "inactive", "0", "disabled", "fenced", True),
+            ("masked", "inactive", "0", "masked", "fenced", True),
+            ("loaded", "failed", "0", "disabled", "fenced", True),
+            ("loaded", "active", "1", "disabled", "fenced", False),
+            ("loaded", "inactive", "12", "disabled", "fenced", False),
+            ("loaded", "inactive", "0", "enabled", "fenced", False),
+            ("loaded", "inactive", "0", "static", "fenced", False),
+            ("not-found", "inactive", "0", "disabled", "fenced", False),
+            ("masked", "inactive", "0", "masked", "disabled", False),
         )
-        for loaded, active, unit, mode, accepted in cases:
-            with self.subTest(loaded=loaded, active=active, unit=unit, mode=mode):
+        for loaded, active, pid, unit, mode, accepted in cases:
+            with self.subTest(loaded=loaded, active=active, pid=pid, unit=unit, mode=mode):
                 result = subprocess.run(
                     ["/bin/bash", "-c", 'source "$1"; guard_stopped "$2"', "guard-test",
                      str(HERE / "common.bash"), mode],
                     env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", PISOBOT_TEST_ROOT="",
-                             FAKE_LOAD=loaded, FAKE_ACTIVE=active, FAKE_UNIT=unit),
+                             FAKE_LOAD=loaded, FAKE_ACTIVE=active, FAKE_PID=pid, FAKE_UNIT=unit),
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(accepted, result.returncode == 0, result.stderr)

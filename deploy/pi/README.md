@@ -1,5 +1,11 @@
 # PisoBot on a Raspberry Pi: migration kit
 
+For the `raspicuatro` → `raspicinco` migration, use [pi5-move.md](pi5-move.md).
+This README and `cutover.md` describe the original VPS → Pi 4 move. Provisioning
+now always installs the auto-deployer's release layout (`--release SHA`,
+`/opt/pisobot/current` and `runtime-venv`, see `autodeploy/README.md`); the
+`/opt/pisobot/app` checkout below applies only to the VPS and old Pi 4 source.
+
 **The Pi can replace the VPS completely. You do not need both subscriptions/
 machines for the current bot.** Keep Hostinger through cutover and a 24-hour
 soak for easy rollback. Afterwards either keep it as an encrypted off-box
@@ -52,11 +58,10 @@ Supported 64-bit Pi runtimes:
 | --- | --- | --- |
 | Raspberry Pi OS / Debian 13 Trixie | 3.13 (`python3`, `python3-venv`) | Target Pi |
 | Older Raspberry Pi OS Bookworm | 3.11 | Not supported |
-| **Ubuntu Server 24.04 LTS, preinstalled `arm64+raspi` image** | **3.12** | Supported path for this kit |
+| Ubuntu Server 24.04 LTS, `arm64+raspi` | 3.12 | Not supported by the release-layout provisioner (deployer requires 3.13) |
 
 Keep the Pi's existing Debian 13 OS; do not reimage it. The provisioner uses
-Debian's `/usr/bin/python3.13` and `python3-venv`, or Ubuntu 24.04's
-`/usr/bin/python3.12` and `python3.12-venv`. It does not replace system Python.
+Debian's `/usr/bin/python3.13` and `python3-venv`. It does not replace system Python.
 Debian 13 offers `age` 1.2.1 (Pi `apt-cache policy age`); Ubuntu 24.04 also
 [packages age](https://packages.ubuntu.com/noble/age), in universe.
 
@@ -162,9 +167,9 @@ if needed. Do not guess `/dev/sda` or erase a disk containing files.
 
 ```sh
 sudo env PISOBOT_EXPECT_HOST=raspicuatro \
-  bash /opt/pisobot/migration/pi-provision.sh --state-uuid REPLACE_WITH_EXT4_UUID --dry-run
+  bash /opt/pisobot/migration/pi-provision.sh --state-uuid REPLACE_WITH_EXT4_UUID --release APPROVED_SHA --dry-run
 sudo env PISOBOT_EXPECT_HOST=raspicuatro \
-  bash /opt/pisobot/migration/pi-provision.sh --state-uuid REPLACE_WITH_EXT4_UUID
+  bash /opt/pisobot/migration/pi-provision.sh --state-uuid REPLACE_WITH_EXT4_UUID --release APPROVED_SHA
 ```
 
 The script mounts the chosen UUID directly at `/var/lib/pisobot`, persists an
@@ -179,9 +184,9 @@ If booting the whole OS from SSD, or temporarily using only high-endurance SD:
 
 ```sh
 sudo env PISOBOT_EXPECT_HOST=raspicuatro \
-  bash /opt/pisobot/migration/pi-provision.sh --root-disk --dry-run
+  bash /opt/pisobot/migration/pi-provision.sh --root-disk --release APPROVED_SHA --dry-run
 sudo env PISOBOT_EXPECT_HOST=raspicuatro \
-  bash /opt/pisobot/migration/pi-provision.sh --root-disk
+  bash /opt/pisobot/migration/pi-provision.sh --root-disk --release APPROVED_SHA
 ```
 
 The choice is saved in `/etc/pisobot/pi-storage`. Re-running without a storage
@@ -192,27 +197,18 @@ Provisioning creates:
 
 | Path | Owner / mode |
 | --- | --- |
-| `/opt/pisobot/app`, `/opt/pisobot/venv`, `/opt/pisobot/migration` | root; readable/executable as appropriate, not service-writable |
+| `/opt/pisobot/{cache.git,releases,venvs,current,runtime-venv}`, `/opt/pisobot/migration`, `/opt/autodeploy` | root; readable/executable as appropriate, not service-writable |
 | `/etc/pisobot` | root, 700 |
 | `/etc/pisobot/pisobot.env` (only after import) | root, 600 |
 | `/var/lib/pisobot`, including user directories | pisobot:pisobot, 700 |
 | State files after import | pisobot:pisobot, 600 |
 
-It installs `requirements.txt` and `requirements-extract.txt` in a **Python
-3.13 venv** on Debian (3.12 on Ubuntu), requiring binary wheels
-(including ARM64 Pillow wheels), runs `pip check`, and actually encodes/decodes
-JPEG and PNG **as `pisobot`**. A missing wheel/codec is a hard failure, not a
-silently incomplete install. If a future Pillow release lacks a suitable
-wheel, investigate its support first. An explicit source-build fallback on
-Ubuntu 24.04 is (on Debian 13 use `python3-dev` instead of `python3.12-dev`):
-
-```sh
-sudo apt-get install -y build-essential python3.12-dev libjpeg-dev zlib1g-dev \
-  libfreetype6-dev liblcms2-dev libwebp-dev libtiff-dev libopenjp2-7-dev
-sudo sh -c 'umask 022; /opt/pisobot/venv/bin/python -m pip install --no-binary=Pillow -r /opt/pisobot/app/requirements.txt -r /opt/pisobot/app/requirements-extract.txt'
-# Re-run provisioning: already-installed compatible dependencies are retained,
-# and the service-user codec check must pass.
-```
+It runs the auto-deployer's `bootstrap`: `requirements.lock` and
+`requirements-extract.lock` go into a **Python 3.13 venv** (Debian 13 only) built
+as `pisobot-build` with `--require-hashes --no-deps --only-binary=:all:` and
+`pip check`, the full app suite runs in the isolated
+sandbox, and provisioning then encodes/decodes JPEG and PNG **as `pisobot`**. A
+missing wheel/codec is a hard failure, not a silently incomplete install.
 
 Provisioning also enables `systemd-timesyncd`, waits up to 120 seconds for
 synchronization, and enables unattended security updates via the
@@ -559,8 +555,8 @@ durable substitute for the original or bypass the failed barrier.
 3. If retrying from the known encrypted final archive, remove **only**
    `/var/lib/pisobot/.import-in-progress` after that review, then re-run import
    with `--replace-state` and the recipients file. To return to the original
-   state instead, select the first encrypted safety copy, add `--recovery`,
-   and acknowledge its recorded source hostname. Use `--allow-older-archive`
+   state instead, select the first encrypted safety copy and use `--recover-local`
+   in place of `--source-stopped HOST`. Use `--allow-older-archive`
    only after accepting the loss of later changes.
    If a crash left `/etc/pisobot/.pisobot.env.import`, inspect and remove only
    that stale staging file too. Never remove state or WAL files from a running
