@@ -489,6 +489,14 @@ time, import refuses unless **`--allow-older-archive`** accompanies
 not a routine retry flag. An unknown scan timestamp warns; it cannot prove the
 archive is newer or compare every intervening button action.
 
+A peer import normally requires the installed release to be exactly the
+snapshot's commit. **`--allow-newer-release`** (peer imports with
+`--source-stopped` only) also accepts an installed release that strictly
+descends from the snapshot commit in its own git history, for a destination
+bootstrapped at a newer locked release; it refuses unrelated, older or unknown
+commits and logs the accepted pair. Review state compatibility between the two
+commits before using it.
+
 Restored env files accept only application variable names, with `STORAGE=local`,
 `FETCH_CHAIN=plain` and the matching state path. `PYTHONPATH`, `LD_PRELOAD`,
 `INSECURE_SSL` and unknown names are refused without logging values.
