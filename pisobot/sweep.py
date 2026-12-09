@@ -17,7 +17,7 @@ import time
 
 from requests import RequestException
 
-from . import archive, config, d1, main as pipeline, prefs, telegram, tracker, users
+from . import archive, config, d1, main as pipeline, net, prefs, telegram, tracker, users
 from .sources import otm_rent, rightmove
 
 log = logging.getLogger(__name__)
@@ -206,7 +206,7 @@ def notify_unseen(keys=None, deadline=None, clock=time.monotonic, stop_event=Non
     """
     if deadline is not None and clock() >= deadline:
         return
-    errors = []
+    errors, stages = [], []
     people = _people_turn(users.everyone(), "unseen_turn")
     for index, person in enumerate(people):
         person_deadline = (None if deadline is None else
@@ -250,9 +250,12 @@ def notify_unseen(keys=None, deadline=None, clock=time.monotonic, stop_event=Non
         except InterruptedError:
             raise
         except Exception as ex:
-            log.error("Unseen notification failed for %s (%s); retained for retry", person.label, type(ex).__name__)
+            who = person.label or person.chat_id or "owner"
+            summary = net.sanitize_error(ex)
+            log.error("Unseen notification failed for %s (%s); retained for retry", who, summary)
             errors.append(ex)
-    return {"complete": not errors, "errors": errors}
+            stages.append(f"unseen_notices[{who}]: {summary}")
+    return {"complete": not errors, "errors": errors, "stages": stages}
 
 
 # ---------- judging archived adverts for each person ----------
@@ -352,7 +355,7 @@ def step(sources, people, stop_event=None, verbose=False, clock=time.monotonic, 
     sources = swept(sources)
     half = config.DEEP_SWEEP_STEP_SECONDS / 2
     deadline = clock() + config.DEEP_SWEEP_STEP_SECONDS
-    errors = []
+    errors, stages = [], []
     for source in sources:
         if clock() >= deadline:
             break
@@ -361,12 +364,15 @@ def step(sources, people, stop_event=None, verbose=False, clock=time.monotonic, 
         except InterruptedError:
             raise
         except Exception as ex:
-            log.error("Deep sweep of %s failed (%s)", source, type(ex).__name__)
+            summary = net.sanitize_error(ex)
+            log.error("Deep sweep of %s failed (%s)", source, summary)
             errors.append(ex)
+            stages.append(f"sweep_crawl[{source}]: {summary}")
     # Reserve time for old durable notices BEFORE judgement can consume the whole slice.
     notices = notify_unseen(deadline=min(deadline, clock() + config.DEEP_SWEEP_STEP_SECONDS * 0.1),
                             clock=clock, stop_event=stop_event)
     errors.extend((notices or {}).get("errors", []))
+    stages.extend((notices or {}).get("stages", []))
     for person in _people_turn(people, "sweep_people_turn"):
         if not person.owner and users.get(person.chat_id) is None:
             continue
@@ -378,9 +384,13 @@ def step(sources, people, stop_event=None, verbose=False, clock=time.monotonic, 
         except InterruptedError:
             raise
         except Exception as ex:
-            log.error("Deep sweep judging failed for %s (%s)", person.label, type(ex).__name__)
+            who = person.label or person.chat_id or "owner"
+            summary = net.sanitize_error(ex)
+            log.error("Deep sweep judging failed for %s (%s)", who, summary)
             errors.append(ex)
+            stages.append(f"sweep_judge[{who}]: {summary}")
     # Retry durable events even when no new sweep finished; never let a backlog hold the poll.
     notices = notify_unseen(deadline=deadline, clock=clock, stop_event=stop_event)
     errors.extend((notices or {}).get("errors", []))
-    return {"complete": not errors, "errors": errors}
+    stages.extend((notices or {}).get("stages", []))
+    return {"complete": not errors, "errors": errors, "stages": stages}

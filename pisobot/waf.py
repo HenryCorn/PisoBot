@@ -1,7 +1,8 @@
 """Opt-in AWS WAF silent-challenge token minter scoped strictly to www.openrent.co.uk.
 
-Off unless OPENRENT_WAF_BROWSER=1. Uses headless Chromium over loopback CDP to read the
-aws-waf-token cookie into requests' cookie jar, cached on disk for 14 minutes.
+Off unless OPENRENT_WAF_BROWSER=1. Tries plain HTTP first when no fresh token is cached and
+launches headless Chromium over loopback CDP only reactively when OpenRent serves an AWS WAF
+silent JS challenge, caching the aws-waf-token cookie on disk for 14 minutes.
 """
 import base64
 from contextlib import contextmanager
@@ -297,6 +298,8 @@ def mint_token(timeout=None):
             raise net.FetchBlocked("OpenRent WAF browser timed out waiting for DevToolsActivePort")
 
         msg_id = 0
+        polls = 0
+        cookie_names = set()
         while time.monotonic() < deadline:
             msg_id += 1
             try:
@@ -306,19 +309,32 @@ def mint_token(timeout=None):
                     raise net.FetchBlocked(f"OpenRent WAF CDP failed: {ex}") from ex
                 time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
                 continue
+            polls += 1
             for cookie in (res.get("result") or {}).get("cookies") or []:
                 domain = (cookie.get("domain") or "").lstrip(".").lower()
-                if (cookie.get("name") == COOKIE_NAME
-                        and isinstance(cookie.get("value"), str) and cookie["value"]
-                        and (domain == HOST or domain == "openrent.co.uk" or domain.endswith(".openrent.co.uk"))):
-                    log.info("openrent_waf_mint ok=1 dt=%.2fs", time.monotonic() - started)
-                    return cookie["value"]
+                if domain == HOST or domain == "openrent.co.uk" or domain.endswith(".openrent.co.uk"):
+                    cname = cookie.get("name")
+                    if isinstance(cname, str) and cname:
+                        cookie_names.add(cname[:40])
+                    if (cname == COOKIE_NAME
+                            and isinstance(cookie.get("value"), str) and cookie["value"]):
+                        log.info("openrent_waf_mint ok=1 dt=%.2fs", time.monotonic() - started)
+                        return cookie["value"]
             if proc.poll() is not None:
                 raise net.FetchBlocked(
                     f"OpenRent WAF browser exited without minting token (rc={proc.returncode})")
             time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
 
-        raise net.FetchBlocked(f"OpenRent WAF token mint timed out after {timeout}s")
+        page_url, page_title = _cdp_page_state(ws_url, msg_id + 1)
+        elapsed = time.monotonic() - started
+        log.warning(
+            "openrent_waf_mint ok=0 dt=%.2fs polls=%d url=%s title=%r cookies=%s",
+            elapsed, polls, page_url, page_title, ",".join(sorted(cookie_names)) or "-",
+        )
+        raise net.FetchBlocked(
+            f"OpenRent WAF token mint timed out after {timeout}s "
+            f"(polls={polls}, url={page_url}, title={page_title!r})"
+        )
     finally:
         if proc is not None:
             try:
@@ -339,12 +355,54 @@ def mint_token(timeout=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _cdp_page_state(ws_url, msg_id):
+    """Best-effort sanitized page URL/title when minting times out (never queries or cookie values)."""
+    try:
+        res = ws_call(ws_url, "Target.getTargets", msg_id=msg_id, deadline=time.monotonic() + 0.75)
+        targets = (res.get("result") or {}).get("targetInfos") or []
+        page_target = next((t for t in targets if t.get("type") == "page"), None)
+        if not page_target:
+            return "no-page", ""
+        raw_url = str(page_target.get("url") or "")
+        if raw_url.startswith("chrome-error://"):
+            clean_url = "chrome-error"
+        elif raw_url.startswith("about:"):
+            clean_url = raw_url.split("?", 1)[0][:32]
+        else:
+            parts = urlsplit(raw_url)
+            host = (parts.hostname or "").lower()
+            if host == HOST or host == "openrent.co.uk" or host.endswith(".openrent.co.uk"):
+                clean_url = f"{parts.scheme}://{host}{parts.path}"[:80]
+            elif host:
+                clean_url = f"{parts.scheme}://{host}"[:60]
+            else:
+                clean_url = "unknown"
+        title = re.sub(r"\s+", " ", str(page_target.get("title") or "")).strip()[:60]
+        return clean_url, title
+    except Exception:
+        return "unavailable", ""
+
+
 def _is_captcha(error):
     response = getattr(error, "response", None)
     if response is None:
         return False
     action = (response.headers.get("x-amzn-waf-action") or "").strip().lower()
     return response.status_code == 405 or action == "captcha"
+
+
+def _is_challenge(error):
+    if _is_captcha(error):
+        return False
+    response = getattr(error, "response", None)
+    if response is None:
+        return False
+    action = (response.headers.get("x-amzn-waf-action") or "").strip().lower()
+    if response.status_code == 202 or action == "challenge":
+        return True
+    return response.status_code < 300 and bool(
+        re.search(r"awswaf\.com|window\.gokuProps", response.text or "", re.I)
+    )
 
 
 def _set_session_cookie(token):
@@ -403,16 +461,20 @@ def page(url, **kw):
     if fresh or (token and getattr(_cycle_local, "mints", 0) >= 1):
         _set_session_cookie(token)
     else:
-        if not _claim_mint_slot():
-            raise net.FetchBlocked("OpenRent WAF token mint cooling down")
-        _store_token(mint_token())
-        net.clear_cooldown(HOST)
+        # Try plain HTTP first when the cached token expired (e.g. after downtime): OpenRent
+        # serves 200 directly whenever its silent WAF challenge is inactive, where eager minting
+        # would hang waiting for an aws-waf-token cookie that is never issued.
+        _evict_token()
 
     try:
         return net.page(url, **kw)
     except net.FetchBlocked as ex:
         _evict_token()
-        if _is_captcha(ex) or not _claim_mint_slot():
+        if not _is_challenge(ex):
+            raise
+        if not _claim_mint_slot():
+            reason = "cycle_cap" if getattr(_cycle_local, "mints", 0) >= 1 else "cooldown"
+            log.info("openrent_waf_mint skipped=%s", reason)
             raise
         _store_token(mint_token())
         net.clear_cooldown(HOST)
