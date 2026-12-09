@@ -1,9 +1,26 @@
 # Pull-based auto-deployment on the Pi
 
 One root-installed stdlib Python controller, one JSON configuration per app,
-and five-minute systemd timers. Only public GitHub HTTPS and outbound requests
-are used. No runner, inbound ports or GitHub-held production credentials.
-The controller does not update itself: install reviewed copies separately.
+and five-minute systemd timers. Only outbound requests are used: public GitHub
+HTTPS, or a private repo over SSH with a root-only read-only deploy key and a
+pinned `known_hosts`. No runner, inbound ports or GitHub-held production
+credentials. The controller does not update itself: install reviewed copies
+separately. Configured apps: `pisobot.conf` and `flightwatch.conf`.
+
+## Per-app configuration
+
+| Key | Meaning |
+| --- | --- |
+| `ci_gate` (`ci_workflow`, `ci_job`) | Require the SHA's successful push run/job. `false`: the sandboxed suite is the only gate (it is always mandatory). |
+| `repo_url`, `git_ssh_key`, `git_known_hosts` | HTTPS `https://github.com/<repo>.git`, or SSH `git@github.com:<repo>.git` with a key and known_hosts under `/etc/autodeploy`. Git runs with `GIT_SSH_COMMAND=ssh -F /dev/null -i KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes ...`; the key is never read or printed by the controller. |
+| `install_mode` | `requirements`: one venv per requirements change (PisoBot). `lock-or-pyproject` (needs `app_install`): a shared dependency venv `venvs/deps-<sha256>` from `lock_file` if present, else static `[project].dependencies` plus `pyproject_extras` and the build backend; reused while those inputs (and Python version/arch) are unchanged. Each release then gets its own `venvs/<sha>` with `pip install --no-deps --force-reinstall --no-index` of the app, layered on the deps venv via a `.pth`, and `pip check`. |
+| `python_min` | Refuse to build/deploy on an older `/usr/bin/python3`. |
+| `test_command`, `test_env`, `state_env` | Sandboxed suite; `{python}` is the candidate venv. `test_env` must not carry service-runtime settings. |
+| `health_type` | `journal` (`health_message`/`health_failure`) or `http`: GET a loopback `health_url`, optional bearer token from one key (`health_token_key`) of a root-0600 file, matched exactly against `health_expect`, stable for `health_stable_seconds`. |
+| `backup_hook` | Installed root-owned argv run with the service stopped, or `null`. |
+| `restart_after` | Services restarted after a successful switch. A failure alerts; it never rolls the app back. |
+| `test_timeout`, `build_timeout` | Bounds for sandbox phases (fall back to `command_timeout`). |
+| `alert_env_file`, `alert_token_key`, `alert_chat_key` | Telegram alert credentials (only those keys are parsed). |
 
 ## Transaction
 
@@ -16,14 +33,26 @@ at `/opt/<app>/releases/<sha>`.
 
 Unchanged requirements reuse the selected venv. Otherwise a venv is built at
 its permanent `/opt/<app>/venvs/<sha>` path, installing all configured manifests
-and running `pip check`. It is never relocated or installed into live.
+and running `pip check` (`lock-or-pyproject` apps: see the table above). Venvs
+are built with `umask 022` and are never relocated or installed into live.
 Builds/tests run in transient systemd units as a separate unprivileged account,
 with `env -i`, isolated HOME/TMP/state, inaccessible real state/environment,
 and writable scratch copies rather than writable releases. Tests additionally
 have private networking. Build processes are stopped before artifacts are
 root-owned and sealed (directories 0755, readable files, executable scripts).
 An interrupted build record fences leftover transient units on the next run.
+Every argument handed to `systemd-run` has `$` escaped as `$$`: systemd expands
+`${VAR}` in transient `ExecStart` arguments, which once emptied the build
+script's `${#requirements[@]}` so venv builds silently installed nothing.
 
+Each phase writes `/opt/<app>/deploy-logs/<sha>-<phase>.log` (`deps`, `build`,
+`install`, `test`, `backup`), truncated per run and bounded to its first 256 KiB
+and last 1 MiB. It ends with `==== AUTODEPLOY <phase> <outcome> in N s ====`
+and a filtered summary (failures, tracebacks, `Ran N tests`, `OK`/`FAILED`),
+which is also the error/alert text. A phase stopped by its timeout says so.
+PisoBot's suite runs with `-W ignore::ResourceWarning` and no `STORAGE`
+override: `STORAGE=local` changed import-time config and caused the Pi 4's
+sandbox-only failures.
 After isolated tests and a final branch/preflight check, the controller:
 
 1. Durably journals the previous release/venv **before stopping** the service.
@@ -31,10 +60,12 @@ After isolated tests and a final branch/preflight check, the controller:
 3. Runs the installed backup hook under the same outer lock.
 4. Atomically replaces `current` and `runtime-venv` separately, with the journal
    covering the interval between replacements.
-5. Starts the service; requires the same PID/invocation, zero restarts, a fresh
-   configured journal message, and two further seconds of stability.
-6. Commits by removing the journal, alerts the owner, and retains three releases,
-   preferring successfully deployed releases. Shared venvs remain referenced.
+5. Starts the service; requires the same PID/invocation, an unchanged restart
+   counter, healthy journal/HTTP status, and `health_stable_seconds` of
+   continuous stability. The old process is fully stopped before the new start.
+6. Commits by removing the journal, alerts the owner, restarts `restart_after`
+   units, and retains three releases, preferring successfully deployed
+   releases. Referenced venvs and dependency venvs are kept; others are pruned.
 
 Failure stops the candidate, restores both old pointers and health-checks the
 old service. Rollback health failure leaves it stopped with the journal intact.
@@ -93,7 +124,7 @@ on the Pi. The commands below assume those reviewed files are in that directory.
 Do not copy application state or credentials into the repository.
 
 ```sh
-scp -r deploy/pi/autodeploy dwight@raspicuatro.local:/tmp/pisobot-autodeploy-install
+scp -r deploy/pi/autodeploy dwight@raspicinco.local:/tmp/pisobot-autodeploy-install
 ```
 
 On the Pi, ensure Python 3.13 venv support, Git, coreutils, and Node (needed by
@@ -163,6 +194,20 @@ Template units are app-agnostic; install another reviewed JSON file under
 installed backup hook, and point that app's service at its own pointers.
 PisoBot's scripts/drop-ins are intentionally app-specific.
 
+### FlightWatch (fresh install with `bootstrap`)
+
+FlightWatch is private: create a read-only GitHub deploy key on the Pi and pin
+GitHub's host keys (`known_hosts.github`, checked against
+`https://api.github.com/meta`). `bootstrap --sha <approved>` fetches, builds,
+tests and creates `releases/<sha>`, `current` and `runtime-venv`, but never
+starts the service; it requires the service to be stopped and its state
+directory to exist. Its drop-in points `flightwatch.service` at
+`/opt/flightwatch/runtime-venv` and requires `autodeploy-recover@flightwatch`.
+Anything else that imports FlightWatch (Hermes' fwmcp/pisomcp) must use
+`/opt/flightwatch/runtime-venv` too and is restarted via `restart_after`.
+HTTP health requires `blocked_until == null`, so a rate-limited FlightWatch
+fails the gate and rolls back. Exact commands are in the autodeploy3 report.
+
 ## Owner rollback
 
 First stop scheduling and any in-flight controller; recovery fences leftover
@@ -193,9 +238,16 @@ python -m unittest discover -s deploy/pi/autodeploy
 bash -n deploy/pi/autodeploy/migrate-pisobot.sh deploy/pi/autodeploy/pisobot-backup.sh
 ```
 
-`rehearse_pi.py` requires Linux root and refuses pre-existing fixtures. Copy
-only the code into a fresh `/tmp` directory, then run `sudo python3
-rehearse_pi.py` there. It creates **only** `/opt/autodeploy-test` and
-`autodeploy-fake-*` units, mocks GitHub/Telegram, uses a local dummy Git repo,
-real sandboxed builds/tests, real journal health and boot recovery, and removes
-its owned fixture/units. Never run the rehearsal against a production config.
+`rehearse_pi.py` requires Linux root, network (pip downloads tiny packages)
+and `openssh-server`, and refuses pre-existing fixtures. Copy only the code into
+a fresh `/tmp` directory, then run `sudo python3 rehearse_pi.py` there. It
+creates **only** `/opt/autodeploy-test` and `autodeploy-fake-*` units, mocks
+GitHub/Telegram, and removes its owned fixture/units. Never run it against a
+production config. Two fake apps:
+
+- PisoBot-style: CI-gated local repo, real sandboxed builds/tests, journal
+  health, rollback, boot recovery, retention.
+- FlightWatch-style: private repo served by a throwaway loopback `sshd` with a
+  throwaway deploy key and pinned known_hosts, no CI gate, `bootstrap`,
+  pyproject then lock dependency venvs, bearer-token HTTP health,
+  `blocked_until` rollback, and a failing `restart_after` dependent.
