@@ -4,6 +4,8 @@ import datetime as dt
 import math
 import re
 
+from . import archive, council_tax
+
 # Benchmark median monthly private rents (Greater London Authority / ONS rental data)
 BOROUGH_MEDIAN_RENTS = {
     "Barking and Dagenham": {1: 1250, 2: 1500, 3: 1750},
@@ -42,19 +44,48 @@ BOROUGH_MEDIAN_RENTS = {
 }
 
 OUTCODE_TO_BOROUGH = {
-    "E1": "Tower Hamlets", "E2": "Tower Hamlets", "E3": "Tower Hamlets", "E5": "Hackney",
-    "E6": "Newham", "E7": "Newham", "E8": "Hackney", "E9": "Hackney", "E13": "Newham",
+    "E1": "Tower Hamlets", "E2": "Tower Hamlets", "E3": "Tower Hamlets", "E4": "Waltham Forest",
+    "E5": "Hackney", "E6": "Newham", "E7": "Newham", "E8": "Hackney", "E9": "Hackney",
+    "E10": "Waltham Forest", "E11": "Waltham Forest", "E12": "Newham", "E13": "Newham",
     "E14": "Tower Hamlets", "E15": "Newham", "E16": "Newham", "E17": "Waltham Forest",
-    "E20": "Newham", "EC1": "Islington", "EC2": "City of London", "EC3": "City of London",
-    "EC4": "City of London", "N1": "Islington", "N4": "Haringey", "N5": "Islington",
-    "N7": "Islington", "N8": "Haringey", "N15": "Haringey", "N16": "Hackney", "N17": "Haringey",
-    "NW1": "Camden", "NW3": "Camden", "NW5": "Camden", "NW6": "Camden", "NW8": "Westminster",
-    "NW10": "Brent", "SE1": "Southwark", "SE5": "Southwark", "SE8": "Lewisham", "SE10": "Greenwich",
+    "E18": "Redbridge", "E20": "Newham", "EC1": "Islington", "EC2": "City of London",
+    "EC3": "City of London", "EC4": "City of London",
+    "N1": "Islington", "N1C": "Camden", "N2": "Barnet", "N3": "Barnet", "N4": "Haringey",
+    "N5": "Islington", "N6": "Camden", "N7": "Islington", "N8": "Haringey", "N9": "Enfield",
+    "N10": "Haringey", "N11": "Barnet", "N12": "Barnet", "N13": "Enfield", "N14": "Barnet",
+    "N15": "Haringey", "N16": "Hackney", "N17": "Haringey", "N18": "Enfield", "N19": "Islington",
+    "N20": "Barnet", "N21": "Enfield", "N22": "Haringey",
+    "NW1": "Camden", "NW2": "Brent", "NW3": "Camden", "NW4": "Barnet", "NW5": "Camden",
+    "NW6": "Camden", "NW7": "Barnet", "NW8": "Westminster", "NW9": "Barnet", "NW10": "Brent",
+    "NW11": "Barnet",
+    "SE1": "Southwark", "SE2": "Greenwich", "SE3": "Lewisham", "SE4": "Lewisham",
+    "SE5": "Southwark", "SE6": "Lewisham", "SE7": "Greenwich", "SE8": "Lewisham",
+    "SE9": "Greenwich", "SE10": "Greenwich", "SE11": "Lambeth", "SE12": "Lewisham",
     "SE13": "Lewisham", "SE14": "Lewisham", "SE15": "Southwark", "SE16": "Southwark",
-    "SE17": "Southwark", "SE18": "Greenwich", "SW1": "Westminster", "SW4": "Lambeth",
-    "SW8": "Lambeth", "SW9": "Lambeth", "SW11": "Wandsworth", "W1": "Westminster",
-    "W2": "Westminster", "W6": "Hammersmith and Fulham", "W12": "Hammersmith and Fulham",
-    "W14": "Hammersmith and Fulham", "WC1": "Camden", "WC2": "Westminster",
+    "SE17": "Southwark", "SE18": "Greenwich", "SE19": "Lambeth", "SE20": "Bromley",
+    "SE21": "Southwark", "SE22": "Southwark", "SE23": "Lewisham", "SE24": "Lambeth",
+    "SE25": "Croydon", "SE26": "Lewisham", "SE27": "Lambeth", "SE28": "Bexley",
+    "SW1": "Westminster", "SW2": "Lambeth", "SW3": "Kensington and Chelsea", "SW4": "Lambeth",
+    "SW5": "Kensington and Chelsea", "SW6": "Hammersmith and Fulham",
+    "SW7": "Kensington and Chelsea", "SW8": "Lambeth", "SW9": "Lambeth",
+    "SW10": "Kensington and Chelsea", "SW11": "Wandsworth", "SW12": "Wandsworth",
+    "SW13": "Richmond upon Thames", "SW14": "Richmond upon Thames", "SW15": "Wandsworth",
+    "SW16": "Lambeth", "SW17": "Wandsworth", "SW18": "Wandsworth", "SW19": "Merton",
+    "SW20": "Merton",
+    "W1": "Westminster", "W2": "Westminster", "W3": "Ealing", "W4": "Hounslow", "W5": "Ealing",
+    "W6": "Hammersmith and Fulham", "W7": "Ealing", "W8": "Kensington and Chelsea",
+    "W9": "Westminster", "W10": "Kensington and Chelsea", "W11": "Kensington and Chelsea",
+    "W12": "Hammersmith and Fulham", "W13": "Ealing", "W14": "Hammersmith and Fulham",
+    "WC1": "Camden", "WC2": "Westminster",
+    "HA0": "Brent", "HA1": "Harrow", "HA9": "Brent",
+    "IG1": "Redbridge", "IG2": "Redbridge", "IG3": "Redbridge", "IG4": "Redbridge",
+    "IG5": "Redbridge", "IG6": "Redbridge", "IG11": "Barking and Dagenham",
+    "TW1": "Richmond upon Thames", "TW3": "Hounslow", "TW7": "Hounslow", "TW8": "Hounslow",
+    "TW9": "Richmond upon Thames",
+    "UB1": "Ealing", "UB2": "Ealing", "UB3": "Hillingdon", "UB5": "Ealing", "UB6": "Ealing",
+    "BR1": "Bromley", "BR3": "Bromley", "CR0": "Croydon", "CR4": "Merton",
+    "EN1": "Enfield", "EN2": "Enfield", "KT1": "Kingston upon Thames",
+    "SM1": "Sutton", "SM4": "Merton",
 }
 
 # Major London parks and commons (lat, lng, name)
@@ -95,10 +126,28 @@ def detect_red_flags(text):
         (r"\b(?:waking\s+watch|remediation\s+costs?\s+payable)\b", "⚠️ Waking watch / remediation"),
         (r"\b(?:sold\s+with\s+tenant|sitting\s+tenant|shared\s+(?:kitchen|bathroom))\b",
          "⚠️ Tenant / shared facilities"),
+        (r"\b(?:electric\s+(?:panel|storage)\s+heaters?|night\s+storage\s+heaters?|"
+         r"economy\s*7\s+heating|no\s+gas\s+(?:supply|central\s+heating))\b",
+         "⚠️ Electric-only heating"),
+        (r"\b(?:lower[\s-]ground\s+floor|sub[\s-]basement|"
+         r"basement\s+(?:flat|apartment|studio|conversion|property))\b",
+         "⚠️ Basement / lower ground"),
+        (r"\b(?:on\s+the\s+market\s+for\s+sale|landlord\s+(?:is\s+)?selling|"
+         r"6[\s-]month\s+(?:let|tenancy)\s+only|short[\s-]let\s+only)\b",
+         "⚠️ Short-let / sale risk"),
+        (r"\b(?:no\s+washing\s+machine|without\s+(?:a\s+)?washing\s+machine|"
+         r"communal\s+(?:laundry|washing\s+machines?))\b",
+         "⚠️ No in-flat washer"),
     ]
+    negatable = {"⚠️ Basement / lower ground"}
     for pattern, label in patterns:
-        if re.search(pattern, blob, re.I):
+        for match in re.finditer(pattern, blob, re.I):
+            if label in negatable:
+                before = blob[max(0, match.start() - 30):match.start()]
+                if re.search(r"\b(?:not|no|never|without)\b[^.;!?]*$", before, re.I):
+                    continue
             flags.append(label)
+            break
     return flags
 
 
@@ -124,17 +173,24 @@ def detect_vibes(text):
     return vibes
 
 
-def opportunity_cost_savings(listing):
-    """Compares total monthly cost to the local borough median private rent for the same bed count."""
-    if not listing.monthly_cost:
-        return None
-    borough = OUTCODE_TO_BOROUGH.get(listing.outcode)
+def local_benchmark_rent(listing, use_archive=True):
+    """Hyper-local median advertised monthly rent (1.2km archive comps when >=6 active, else borough)."""
+    studio = bool(getattr(listing, "studio", False))
+    beds_query = 0 if studio else max(1, listing.bedrooms or 1)
+    if use_archive and listing.lat is not None and listing.lng is not None and archive.enabled():
+        try:
+            local = archive.local_rent_median(
+                listing.lat, listing.lng, beds_query, exclude_key=listing.key
+            )
+            if local:
+                return local
+        except Exception:
+            pass
+    borough = (council_tax.borough(listing.address, listing.outcode)
+               or OUTCODE_TO_BOROUGH.get(listing.outcode))
     beds = max(1, min(listing.bedrooms or 1, 3))
-    median = None
-    if borough and borough in BOROUGH_MEDIAN_RENTS:
-        median = BOROUGH_MEDIAN_RENTS[borough].get(beds)
+    median = BOROUGH_MEDIAN_RENTS.get(borough, {}).get(beds) if borough else None
     if not median:
-        # Fallback by postal region
         out = listing.outcode or ""
         if out.startswith(("EC", "WC")):
             median = {1: 2100, 2: 2700, 3: 3500}.get(beds, 2100)
@@ -142,7 +198,19 @@ def opportunity_cost_savings(listing):
             median = {1: 1700, 2: 2150, 3: 2700}.get(beds, 1700)
         else:
             median = {1: 1350, 2: 1650, 3: 2000}.get(beds, 1350)
-    savings = round(median - listing.monthly_cost)
+    return round(median * 0.82) if studio else median
+
+
+def opportunity_cost_savings(listing, use_archive=True):
+    """Compares private lets' advertised rent (or sale/scheme monthly cost) to local benchmark rent."""
+    if listing.tenure == "rent" and listing.bills is not None:
+        comparable = listing.rent
+    else:
+        comparable = listing.monthly_cost
+    if not comparable:
+        return None
+    median = local_benchmark_rent(listing, use_archive=use_archive)
+    savings = round(median - comparable)
     return savings if savings > 0 else None
 
 
@@ -161,27 +229,47 @@ def nearby_green_spaces(lat, lng, max_dist_m=600):
     return nearby[:1]
 
 
-def deal_hunter_signals(listing, seen_record, now=None):
-    """Calculates days on market and price drop momentum for negotiation leverage."""
+def deal_hunter_signals(listing, seen_record, now=None, use_archive=True):
+    """Calculates price-drop momentum (seen, archive sweep, or portal) and days-on-market leverage."""
     now = now or dt.datetime.now()
-    if not seen_record:
-        return None
-    first_iso = seen_record.get("first")
-    if not first_iso:
-        return None
-    try:
-        first_dt = dt.datetime.fromisoformat(first_iso[:16])
-        days = (now - first_dt).days
-    except (ValueError, TypeError):
-        return None
-    if listing.tenure == "rent":
-        # advertised rent: the all-in figure moves with per-listing bills estimates
-        prev_cost, current = seen_record.get("rent"), listing.rent
-    else:
-        prev_cost, current = seen_record.get("cost"), listing.monthly_cost
-    if prev_cost and current and (prev_cost - current) >= 30:
-        drop = round(prev_cost - current)
-        return f"🏷️ Price cut (-£{drop}/mo)"
-    if days >= 45:
-        return f"⏳ {days}d on market (Negotiation potential)"
+    if seen_record:
+        if listing.tenure == "rent":
+            # advertised rent: the all-in figure moves with per-listing bills estimates
+            prev_cost, current = seen_record.get("rent"), listing.rent
+        else:
+            prev_cost, current = seen_record.get("cost"), listing.monthly_cost
+        if prev_cost and current and (prev_cost - current) >= 30:
+            drop = round(prev_cost - current)
+            return f"🏷️ Price cut (-£{drop}/mo)"
+
+    if use_archive and listing.tenure == "rent" and listing.rent and archive.enabled():
+        try:
+            obs = [r["rent"] for r in archive.history(listing.key)
+                   if r.get("status") == "active" and r.get("rent")]
+        except Exception:
+            obs = []
+        prev_active = next((r for r in reversed(obs) if r != listing.rent), None)
+        if prev_active and (prev_active - listing.rent) >= 30:
+            return f"🏷️ Price cut (-£{round(prev_active - listing.rent)}/mo)"
+
+    if getattr(listing, "update_reason", None) == "reduced":
+        return "🏷️ Reduced on portal"
+
+    if seen_record and seen_record.get("first"):
+        try:
+            first_dt = dt.datetime.fromisoformat(seen_record["first"][:16])
+            days = (now - first_dt).days
+            if days >= 45:
+                return f"⏳ {days}d on market (Negotiation potential)"
+        except (ValueError, TypeError):
+            pass
+
+    if listing.tenure == "rent" and getattr(listing, "first_listed", None):
+        try:
+            today = now.date() if isinstance(now, dt.datetime) else now
+            portal_days = (today - dt.date.fromisoformat(str(listing.first_listed)[:10])).days
+            if portal_days >= 21:
+                return f"⏳ {portal_days}d on market (Negotiation potential)"
+        except (ValueError, TypeError):
+            pass
     return None

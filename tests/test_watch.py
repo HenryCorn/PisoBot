@@ -693,6 +693,27 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(any(s.startswith("fetch_sources[orent]:") for s in stages))
         self.assertIn("enrichment[owner]: 1 failed", stages)
 
+    def test_adaptive_watch_interval_follows_london_peak_and_offpeak_hours(self):
+        import datetime as dt
+
+        tz = watch.LONDON
+        # Wednesday 10:30 UK -> peak fast cadence (10m from 15m base)
+        self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 9, 10, 30, tzinfo=tz)), 10.0)
+        # Saturday 14:00 UK -> letting agents open Saturday, still peak (10m)
+        self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 12, 14, 0, tzinfo=tz)), 10.0)
+        # Sunday 14:00 UK -> standard base cadence (15m)
+        self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 13, 14, 0, tzinfo=tz)), 15.0)
+        # Wednesday 20:30 UK -> evening shoulder (15m)
+        self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 9, 20, 30, tzinfo=tz)), 15.0)
+        # Overnight 02:15 UK -> gentler cadence (24m from 15m base)
+        self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 9, 2, 15, tzinfo=tz)), 24.0)
+
+        # Explicit env overrides take precedence
+        with patch.object(config, "WATCH_PEAK_INTERVAL_MIN", 6), \
+                patch.object(config, "WATCH_OFFPEAK_INTERVAL_MIN", 30):
+            self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 9, 9, 0, tzinfo=tz)), 6.0)
+            self.assertEqual(watch.interval_minutes(dt.datetime(2026, 12, 9, 23, 30, tzinfo=tz)), 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

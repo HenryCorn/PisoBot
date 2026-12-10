@@ -202,6 +202,7 @@ def passes_area(l, deadline=None, clock=time.monotonic):
     # set before the limit is applied so a rejection still records the minutes it was judged on
     l.travel_minutes, l.route, l.station, l.walk_minutes = j["minutes"], j["route"], j["station"], j["walk"]
     l.changes = j.get("changes", 0)
+    l.commute_cost_monthly = enrich.monthly_commute_cost(j.get("fare_pence"))
     # Personal limits on the same journey, before the crime lookup (a further request) is spent
     if config.MAX_WALK_MINUTES is not None and (l.walk_minutes or 0) > config.MAX_WALK_MINUTES:
         return "walk"
@@ -603,19 +604,22 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     new_match_keys = {l.key for l in matches if l.key not in seen}
     print(f"current matches: {len(matches)} (+{len(hidden)} hidden)")
 
-    # 3. Intelligence & Taste preference matching
+    # 3. Intelligence & Taste preference matching (optional enrichment: never fail a cycle)
     taste_engine = taste.TasteProfile(
         p.get("saved", {}), p.get("hidden", []), p.get("hidden_dev", []), seen, p.get("feedback", [])
     )
     for l in matches:
-        l.red_flags = intelligence.detect_red_flags(l.description)
-        l.vibes = intelligence.detect_vibes(l.description)
-        l.livability_tags = intelligence.nearby_green_spaces(l.lat, l.lng)
-        if places.enabled():           # optional (PLACE_TILES=1): in-memory lookup, never raises
-            l.place_line = places.line(l.lat, l.lng)
-        l.rent_savings = intelligence.opportunity_cost_savings(l)
-        l.deal_tag = intelligence.deal_hunter_signals(l, seen.get(l.key))
-        l.match_score, l.match_reasons = taste_engine.match(l)
+        try:
+            l.red_flags = intelligence.detect_red_flags(l.description)
+            l.vibes = intelligence.detect_vibes(l.description)
+            l.livability_tags = intelligence.nearby_green_spaces(l.lat, l.lng)
+            if places.enabled():           # optional (PLACE_TILES=1): in-memory lookup, never raises
+                l.place_line = places.line(l.lat, l.lng)
+            l.rent_savings = intelligence.opportunity_cost_savings(l, use_archive=live)
+            l.deal_tag = intelligence.deal_hunter_signals(l, seen.get(l.key), use_archive=live)
+            l.match_score, l.match_reasons = taste_engine.match(l)
+        except Exception as ex:
+            print(f"intelligence skipped for {l.key}: {net.sanitize_error(ex)}", file=sys.stderr)
 
     # 4. saved homes: price changes and disappearances
     by_key = {l.key: l for l in matches}

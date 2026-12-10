@@ -52,6 +52,29 @@ def _station(leg):
     return s
 
 
+TFL_BUS_HOPPER_PENCE = 175
+COMMUTE_TRIPS_PER_MONTH = 40   # ~20 office days return
+
+
+def _peak_fare_pence(journey_obj, ride_legs):
+    """Single peak adult fare in pence from TfL's fare block, £0 for walk/cycle, or Hopper bus fare."""
+    if not ride_legs:
+        return 0
+    total = (journey_obj.get("fare") or {}).get("totalCost")
+    if isinstance(total, (int, float)) and total > 0:
+        return int(round(total))
+    if all(l.get("mode", {}).get("id") == "bus" for l in ride_legs):
+        return TFL_BUS_HOPPER_PENCE
+    return None
+
+
+def monthly_commute_cost(fare_pence, trips=COMMUTE_TRIPS_PER_MONTH):
+    """Estimated monthly weekday commuter outlay (£) from a single peak fare in pence."""
+    if fare_pence is None:
+        return None
+    return round(fare_pence * trips / 100)
+
+
 def _choose_journey(options):
     """Fastest returned option meeting personal walk/change limits, if one exists."""
     if not options:
@@ -96,6 +119,7 @@ def journey(lat, lng):
             "station": _station(ride[0]) if ride else None,
             "walk": first_walk,
             "changes": max(len(ride) - 1, 0),
+            "fare_pence": _peak_fare_pence(j, ride),
         })
     cache.put("journey_options_v1", key, options)
     # Legacy/default consumers must always see the unconstrained fastest option.

@@ -74,6 +74,8 @@ RENT_REFRESH_HOURS = _env("RENT_REFRESH_HOURS", 2)
 RENT_REFRESH_MINUTES = _env("RENT_REFRESH_MINUTES", RENT_REFRESH_HOURS * 60)
 RENT_MAX_PAGES = _env("RENT_MAX_PAGES", 20, int)
 WATCH_INTERVAL_MIN = _env("WATCH_INTERVAL_MIN", 15)
+WATCH_PEAK_INTERVAL_MIN = _env("WATCH_PEAK_INTERVAL_MIN", None)         # Mon-Sat 08:00-19:00 UK; auto ~2/3 of base when unset
+WATCH_OFFPEAK_INTERVAL_MIN = _env("WATCH_OFFPEAK_INTERVAL_MIN", None)   # 23:00-07:00 UK; auto ~1.6x base when unset
 WATCH_FAILURE_LIMIT = _env("WATCH_FAILURE_LIMIT", 3, int)
 WATCH_SOURCES = os.environ.get("WATCH_SOURCES", "rm,otmr,orent")
 # VPS deep sweep (sweep.py): a full crawl of Rightmove and OnTheMarket lettings, sliced into price
