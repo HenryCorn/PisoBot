@@ -18,7 +18,6 @@
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,
-  "id": null,
   "links": [],
   "liveNow": false,
   "panels": [
@@ -53,12 +52,15 @@
                 "value": 3000
               }
             ]
-          }
+          },
+          "min": 1000,
+          "max": 1700,
+          "unit": "currencyGBP"
         },
         "overrides": []
       },
       "gridPos": {
-        "h": 12,
+        "h": 14,
         "w": 16,
         "x": 0,
         "y": 0
@@ -90,9 +92,14 @@
                   "fixed": "blue"
                 },
                 "size": {
-                  "fixed": 8,
+                  "fixed": 11,
+                  "min": 6,
                   "max": 16,
-                  "min": 5,
+                  "mode": "fixed"
+                },
+                "opacity": 0.95,
+                "symbol": {
+                  "fixed": "img/icons/marker/circle.svg",
                   "mode": "fixed"
                 }
               },
@@ -101,7 +108,9 @@
             "name": "Current flats",
             "type": "markers",
             "location": {
-              "mode": "auto"
+              "mode": "coords",
+              "latitude": "lat",
+              "longitude": "lon"
             },
             "tooltip": true
           }
@@ -110,100 +119,73 @@
           "mode": "details"
         },
         "view": {
-          "id": "fit",
-          "lat": 51.5072,
-          "lon": -0.1276,
-          "zoom": 10
+          "id": "coords",
+          "lat": 51.555,
+          "lon": -0.13,
+          "zoom": 11.3,
+          "allLayers": true
         }
       },
       "targets": [
         {
+          "refId": "A",
           "datasource": {
             "type": "loki",
             "uid": "grafanacloud-logs"
           },
           "editorMode": "code",
-          "expr": "{service_name=\"pisobot-watch\"} |= \"FLAT \" | regexp \"FLAT (?P<flat>\\\\{.*\\\\})\" | line_format \"{{.flat}}\" | json",
-          "queryType": "range",
-          "refId": "A"
+          "expr": "max by (id, lat, lon, area, postcode_district, beds, travel_min, url, status, source, user) (max_over_time({service_name=\"pisobot-watch\"} |= \"FLAT \" | pattern \"FLAT <flat>\" | line_format \"{{.flat}}\" | json | current=\"true\" | unwrap rent_pcm [90m]))",
+          "queryType": "instant",
+          "instant": true,
+          "range": false,
+          "legendFormat": ""
         }
       ],
       "transformations": [
         {
-          "id": "groupBy",
+          "id": "labelsToFields",
           "options": {
-            "fields": {
-              "id": {
-                "aggregations": [],
-                "operation": "groupby"
-              },
-              "current": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "lat": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "lon": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "rent_pcm": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "area": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "beds": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "travel_min": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "url": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              }
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value": "rent_pcm",
+              "Value #A": "rent_pcm"
             }
           }
         },
         {
-          "id": "filterByValue",
+          "id": "convertFieldType",
           "options": {
-            "filters": [
+            "conversions": [
               {
-                "config": {
-                  "id": "equal",
-                  "options": {
-                    "value": true
-                  }
-                },
-                "fieldName": "current"
+                "targetField": "lat",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "lon",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "beds",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "travel_min",
+                "destinationType": "number"
               }
             ],
-            "match": "all",
-            "type": "include"
+            "fields": {}
           }
         }
       ],
@@ -216,25 +198,7 @@
         "uid": "grafanacloud-logs"
       },
       "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "align": "auto",
-            "cellOptions": {
-              "type": "auto"
-            },
-            "inspect": false
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          }
-        },
+        "defaults": {},
         "overrides": [
           {
             "matcher": {
@@ -246,11 +210,47 @@
                 "id": "links",
                 "value": [
                   {
-                    "targetBlank": true,
                     "title": "Open listing",
-                    "url": "${__value.raw}"
+                    "url": "${__value.raw}",
+                    "targetBlank": true
                   }
                 ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "rent"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyGBP"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lat"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lon"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
               }
             ]
           }
@@ -264,102 +264,101 @@
       },
       "id": 2,
       "options": {
-        "showHeader": true
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "rent",
+            "desc": false
+          }
+        ]
       },
       "targets": [
         {
+          "refId": "A",
           "datasource": {
             "type": "loki",
             "uid": "grafanacloud-logs"
           },
           "editorMode": "code",
-          "expr": "{service_name=\"pisobot-watch\"} |= \"FLAT \" | regexp \"FLAT (?P<flat>\\\\{.*\\\\})\" | line_format \"{{.flat}}\" | json",
-          "queryType": "range",
-          "refId": "A"
+          "expr": "max by (id, lat, lon, area, postcode_district, beds, travel_min, url, status, source, user) (max_over_time({service_name=\"pisobot-watch\"} |= \"FLAT \" | pattern \"FLAT <flat>\" | line_format \"{{.flat}}\" | json | current=\"true\" | unwrap rent_pcm [90m]))",
+          "queryType": "instant",
+          "instant": true,
+          "range": false,
+          "legendFormat": ""
         }
       ],
       "transformations": [
         {
-          "id": "groupBy",
+          "id": "labelsToFields",
           "options": {
-            "fields": {
-              "id": {
-                "aggregations": [],
-                "operation": "groupby"
-              },
-              "current": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "source": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "area": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "rent_pcm": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "beds": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "travel_min": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "status": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "user": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              },
-              "url": {
-                "aggregations": [
-                  "lastNotNull"
-                ],
-                "operation": "aggregate"
-              }
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value": "rent_pcm",
+              "Value #A": "rent_pcm"
             }
           }
         },
         {
-          "id": "filterByValue",
+          "id": "convertFieldType",
           "options": {
-            "filters": [
+            "conversions": [
               {
-                "config": {
-                  "id": "equal",
-                  "options": {
-                    "value": true
-                  }
-                },
-                "fieldName": "current"
+                "targetField": "lat",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "lon",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "beds",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "travel_min",
+                "destinationType": "number"
               }
             ],
-            "match": "all",
-            "type": "include"
+            "fields": {}
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "area": 0,
+              "rent_pcm": 1,
+              "beds": 2,
+              "travel_min": 3,
+              "postcode_district": 4,
+              "source": 5,
+              "status": 6,
+              "url": 7
+            },
+            "excludeByName": {
+              "lat": true,
+              "lon": true,
+              "id": true,
+              "user": true,
+              "Time": true
+            },
+            "renameByName": {
+              "rent_pcm": "rent",
+              "travel_min": "travel (min)",
+              "postcode_district": "district"
+            }
           }
         }
       ],
@@ -373,28 +372,51 @@
       },
       "fieldConfig": {
         "defaults": {
+          "unit": "prefix:\u00a3",
+          "decimals": 0,
           "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "showPoints": "always"
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "0.25"
+            },
+            "properties": [
               {
-                "color": "green",
-                "value": null
+                "id": "displayName",
+                "value": "cheapest quarter under"
               }
             ]
           },
-          "unit": "currencyGBP"
-        },
-        "overrides": []
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "0.5"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "median"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "0.75"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "75% under"
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -404,28 +426,30 @@
       },
       "id": 3,
       "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
         },
-        "tooltip": {
-          "mode": "single"
-        }
+        "textMode": "value_and_name",
+        "colorMode": "none",
+        "graphMode": "none",
+        "orientation": "horizontal"
       },
       "targets": [
         {
+          "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "editorMode": "code",
-          "expr": "pisobot_match_rent_pcm",
-          "legendFormat": "{{user}} p{{quantile}}",
-          "refId": "A"
+          "expr": "max by (quantile) (pisobot_match_rent_pcm)",
+          "legendFormat": "{{quantile}}",
+          "instant": true
         }
       ],
-      "title": "Rent distribution (monthly)",
-      "type": "timeseries"
+      "title": "Rent of current matches",
+      "type": "stat"
     },
     {
       "datasource": {
@@ -435,23 +459,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisLabel": "Current matches",
-            "drawStyle": "bars",
-            "fillOpacity": 80,
-            "lineWidth": 1
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
+            "mode": "fixed",
+            "fixedColor": "orange"
           }
         },
         "overrides": []
@@ -464,28 +473,51 @@
       },
       "id": 4,
       "options": {
+        "orientation": "horizontal",
+        "xField": "district",
+        "showValue": "always",
         "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
+          "showLegend": false
         },
-        "tooltip": {
-          "mode": "single"
-        }
+        "barWidth": 0.8
       },
       "targets": [
         {
+          "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "editorMode": "code",
-          "expr": "pisobot_matches_by_district",
-          "legendFormat": "{{district}} · {{user}}",
-          "refId": "A"
+          "expr": "sum by (district) (last_over_time(pisobot_matches_by_district[30m]))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": "{{district}}"
         }
       ],
       "title": "Matches by district",
-      "type": "barchart"
+      "type": "barchart",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Value",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ]
     },
     {
       "datasource": {
@@ -495,22 +527,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 80,
-            "lineWidth": 1
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": null
-              }
-            ]
+            "mode": "fixed",
+            "fixedColor": "red"
           }
         },
         "overrides": []
@@ -523,28 +541,50 @@
       },
       "id": 5,
       "options": {
+        "orientation": "horizontal",
+        "xField": "reason",
+        "showValue": "always",
         "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "single"
+          "showLegend": false
         }
       },
       "targets": [
         {
+          "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "editorMode": "code",
-          "expr": "sum by (source, reason) (pisobot_funnel_rejected)",
-          "legendFormat": "{{source}} · {{reason}}",
-          "refId": "A"
+          "expr": "sum by (reason) (last_over_time(pisobot_funnel_rejected[30m]))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": "{{reason}}"
         }
       ],
-      "title": "Funnel rejections (last cycle)",
-      "type": "barchart"
+      "title": "Why listings were rejected (last scan)",
+      "type": "barchart",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Value",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ]
     },
     {
       "datasource": {
@@ -558,8 +598,7 @@
           },
           "custom": {
             "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1
+            "fillOpacity": 80
           },
           "mappings": [],
           "thresholds": {
@@ -570,7 +609,8 @@
                 "value": null
               }
             ]
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -602,7 +642,7 @@
           "refId": "A"
         }
       ],
-      "title": "New matches per cycle",
+      "title": "New flats found per scan",
       "type": "timeseries"
     }
   ],
@@ -623,6 +663,5 @@
   "timezone": "browser",
   "title": "PisoBot flats",
   "uid": "pisobot-flats",
-  "version": 1,
   "weekStart": ""
 }
