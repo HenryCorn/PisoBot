@@ -81,6 +81,13 @@ class Watcher:
             if entry and entry not in stage_failures:
                 stage_failures.append(entry)
 
+        def add_person_metrics(metric_user, result):
+            flats = result.get("flat_metrics") or {}
+            metric_user["districts"] = flats.get("districts", {})
+            metric_user["rents"] = flats.get("rents", [])
+            metric_user["new"] = int(flats.get("new", 0))
+            metric_user["funnel"] = result.get("funnel") or {}
+
         alert_budgets = {p.chat_id: pipeline.new_alert_budget() for p in people}
         with pipeline.locked(), waf.cycle():
             for params, group in users.search_groups(people):
@@ -106,7 +113,9 @@ class Watcher:
                     if not person.owner and users.get(person.chat_id) is None:
                         continue
                     metric_label = app_metrics.user_label(person)
-                    metric_user = user_stats.setdefault(metric_label, {"matches": 0, "alerts": 0})
+                    metric_user = user_stats.setdefault(metric_label, {
+                        "matches": 0, "alerts": 0, "districts": {}, "rents": [], "new": 0, "funnel": {},
+                    })
                     try:
                         with users.use(person), users.criteria(person.params):
                             result = self._person_cycle(kind if person.chat_id == report_chat else "rentals",
@@ -119,6 +128,7 @@ class Watcher:
                         if isinstance(partial, dict):
                             metric_user["matches"] += int(partial.get("matches", 0))
                             metric_user["alerts"] += int(partial.get("sent", 0))
+                            add_person_metrics(metric_user, partial)
                         stage = "alert_delivery" if hasattr(ex, "pisobot_delivery_result") else "person_cycle"
                         who = person.label or person.chat_id or "owner"
                         summary = net.sanitize_error(ex)
@@ -129,6 +139,7 @@ class Watcher:
                         continue
                     metric_user["matches"] += int(result.get("matches", 0))
                     metric_user["alerts"] += int(result.get("sent", 0))
+                    add_person_metrics(metric_user, result)
                     who = person.label or person.chat_id or "owner"
                     totals["people"][person.label] = result["matches"]
                     totals["matches"] += result["matches"]

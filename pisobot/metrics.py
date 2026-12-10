@@ -7,8 +7,17 @@ import subprocess
 import tempfile
 import threading
 
+from .models import LONDON_AREAS
+
 
 METRICS_ENV = "PISOBOT_METRICS_DIR"
+_SOURCES = frozenset({"rm", "otmr", "orent", "stbr", "lqr", "sr"})
+_REASONS = frozenset({
+    "all_in_cap", "area_excluded", "area_outside", "beds", "changes", "cost", "crime",
+    "deferred", "details", "duplicate", "duplicate_id", "enrichment", "furnishing", "hidden",
+    "keywords", "min_rent", "no location", "rent_cap", "studio", "studio_area", "too far",
+    "travel", "walk",
+})
 
 
 def user_label(person):
@@ -27,6 +36,31 @@ def _number(value):
     if not math.isfinite(number):
         raise ValueError("metric values must be finite")
     return format(number, ".9g")
+
+
+def _quantile(values, q):
+    values = sorted(float(value) for value in values)
+    if not values:
+        return None
+    pos = (len(values) - 1) * q
+    low = math.floor(pos)
+    high = math.ceil(pos)
+    return values[low] + (values[high] - values[low]) * (pos - low)
+
+
+def _district(value):
+    value = str(value).upper()
+    return value if re.fullmatch(r"[A-Z]{1,2}\d[A-Z\d]?", value) and value in LONDON_AREAS else "other"
+
+
+def _source(value):
+    value = str(value)
+    return value if value in _SOURCES else "other"
+
+
+def _reason(value):
+    value = str(value)
+    return value if value in _REASONS else "other"
 
 
 def build_sha():
@@ -87,6 +121,36 @@ def render(snapshot, sha=None):
         lines.append(f'pisobot_matches{{user="{escaped}"}} {int(values["matches"])}')
         lines.append(f'pisobot_alerts_sent_last_cycle{{user="{escaped}"}} {int(values["alerts"])}')
     lines.extend([
+        "# HELP pisobot_matches_by_district Current visible matches grouped by postcode district.",
+        "# TYPE pisobot_matches_by_district gauge",
+    ])
+    for label, values in sorted(snapshot["users"].items()):
+        escaped = _escape_label(label)
+        for district, count in sorted(values["districts"].items()):
+            lines.append(f'pisobot_matches_by_district{{district="{district}",user="{escaped}"}} {count}')
+    lines.extend([
+        "# HELP pisobot_match_rent_pcm Current visible advertised rent quantiles in pounds per month.",
+        "# TYPE pisobot_match_rent_pcm gauge",
+    ])
+    for label, values in sorted(snapshot["users"].items()):
+        escaped = _escape_label(label)
+        for quantile in (0.25, 0.5, 0.75):
+            value = _quantile(values["rents"], quantile)
+            if value is not None:
+                lines.append(f'pisobot_match_rent_pcm{{quantile="{quantile:g}",user="{escaped}"}} {_number(value)}')
+    lines.extend([
+        "# HELP pisobot_new_matches_last_cycle Newly discovered visible matches in the last rental cycle.",
+        "# TYPE pisobot_new_matches_last_cycle gauge",
+    ])
+    for label, values in sorted(snapshot["users"].items()):
+        lines.append(f'pisobot_new_matches_last_cycle{{user="{_escape_label(label)}"}} {values["new"]}')
+    lines.extend([
+        "# HELP pisobot_funnel_rejected Rejected listings by source and filter reason across the last cycle.",
+        "# TYPE pisobot_funnel_rejected gauge",
+    ])
+    for (source, reason), count in sorted(snapshot["funnel"].items()):
+        lines.append(f'pisobot_funnel_rejected{{source="{source}",reason="{reason}"}} {count}')
+    lines.extend([
         "# HELP pisobot_waf_mints_total WAF token mint attempts since watcher start.",
         "# TYPE pisobot_waf_mints_total counter",
         f"pisobot_waf_mints_total {int(snapshot['waf_mints_total'])}",
@@ -140,6 +204,7 @@ class Writer:
             "success": 0,
             "sources": {},
             "users": {},
+            "funnel": {},
             "waf_mints_total": 0,
             "waf_last_mint_success": None,
             "listener_up": 0,
@@ -165,9 +230,27 @@ class Writer:
                 label: {
                     "matches": int(values.get("matches", 0)),
                     "alerts": int(values.get("alerts", 0)),
+                    "districts": {
+                        _district(district): int(count)
+                        for district, count in values.get("districts", {}).items()
+                    },
+                    "rents": [
+                        float(value) for value in values.get("rents", ())
+                        if math.isfinite(float(value)) and float(value) >= 0
+                    ],
+                    "new": int(values.get("new", 0)),
                 }
                 for label, values in users.items()
             }
+            funnel = {}
+            for values in users.values():
+                for source, source_values in values.get("funnel", {}).items():
+                    source = _source(source)
+                    reasons = source_values.get("rejected", {})
+                    for reason, count in reasons.items():
+                        key = (source, _reason(reason))
+                        funnel[key] = funnel.get(key, 0) + max(0, int(count))
+            snapshot["funnel"] = funnel
             snapshot["waf_mints_total"] = int(waf_state.get("mints_total", 0))
             snapshot["waf_last_mint_success"] = waf_state.get("last_mint_success")
             self._write_locked()

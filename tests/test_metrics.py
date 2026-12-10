@@ -44,6 +44,33 @@ class MetricsTests(unittest.TestCase):
             writer.record_cycle(1000.0, 1.0, False, {}, {}, {})
             write.assert_not_called()
 
+    def test_writer_emits_bounded_flat_aggregates(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {metrics.METRICS_ENV: directory}):
+            writer = metrics.Writer()
+            writer.record_cycle(
+                1000.0, 1.0, True, {}, {
+                    "Alice": {
+                        "matches": 2,
+                        "alerts": 0,
+                        "districts": {"E5": 2, "ZZ999": 1},
+                        "rents": [1000, 2000, 3000, 4000],
+                        "new": 1,
+                        "funnel": {"rm": {"rejected": {"crime": 2, "unbounded-input": 9}}},
+                    },
+                }, {},
+            )
+            text = (Path(directory) / "pisobot.prom").read_text(encoding="utf-8")
+
+        self.assertIn('pisobot_matches_by_district{district="E5",user="Alice"} 2', text)
+        self.assertIn('pisobot_matches_by_district{district="other",user="Alice"} 1', text)
+        self.assertIn('pisobot_match_rent_pcm{quantile="0.25",user="Alice"} 1750', text)
+        self.assertIn('pisobot_match_rent_pcm{quantile="0.5",user="Alice"} 2500', text)
+        self.assertIn('pisobot_match_rent_pcm{quantile="0.75",user="Alice"} 3250', text)
+        self.assertIn('pisobot_new_matches_last_cycle{user="Alice"} 1', text)
+        self.assertIn('pisobot_funnel_rejected{source="rm",reason="crime"} 2', text)
+        self.assertIn('pisobot_funnel_rejected{source="rm",reason="other"} 9', text)
+
     def test_atomic_write_replaces_only_after_complete_temp_file(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "pisobot.prom"
