@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from requests import RequestException
 
 from . import (archive, cache, collage, config, costs, d1, enrich, extract, intelligence, mapgen, models, net,
-               places, prefs, ranking, renter, rental_text, taste, telegram, tracker, users, waf)
+               flatmetrics, places, prefs, ranking, renter, rental_text, taste, telegram, tracker, users, waf)
 from .sources import lq, nhg, onthemarket, openrent, otm_rent, rightmove, sharetobuy, spareroom, zoopla
 from .sources import detail_fields, private_rent_costs
 
@@ -600,6 +600,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     hidden = [l for l in matches if prefs.is_hidden(p, l)]
     matches = [l for l in matches if not prefs.is_hidden(p, l)]
     fresh = sum(1 for l in matches if l.key not in seen)   # not yet recorded for this person
+    new_match_keys = {l.key for l in matches if l.key not in seen}
     print(f"current matches: {len(matches)} (+{len(hidden)} hidden)")
 
     # 3. Intelligence & Taste preference matching
@@ -669,6 +670,15 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     since = (cache.get("meta", users.scoped("last_rentals_report")) or "") if rentals else p.get("last_report", "")
     new_keys = {l.key for l in matches if l.key not in seen or seen[l.key].get("first", "") > since}
     saved_keys = set(p["saved"])
+    flat_stats = {}
+    if rentals:
+        try:  # observability must never break a rental cycle
+            flat_stats = flatmetrics.record_cycle(
+                users.current(), matches, hidden, saved_keys, new_match_keys, seen, funnel["sources"],
+                emit_events=live and not sweep and users.current() is not None,
+            )
+        except Exception as ex:
+            print(f"flat metrics skipped ({type(ex).__name__})", file=sys.stderr)
 
     def flags_of(l):
         return " ".join(f for f, on in (("🆕", l.key in new_keys), ("❤️", l.key in saved_keys)) if on)
@@ -847,7 +857,8 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     result = {"matches": len(matches), "failures": failures, "enrich_failures": enrich_failures,
               "complete": not failures and (local_rentals or not enrich_failures), "fresh": fresh,
               "baseline_fresh": baseline_fresh, "degraded": enrich_failures + deferred_failures,
-              "processed": processed, "sent": len(delivered)}
+              "processed": processed, "sent": len(delivered), "flat_metrics": flat_stats,
+              "funnel": funnel["sources"]}
     if delivery_errors:
         # The persisted batch can yield to other inventory without hiding the cycle error.
         # Only send-phase failures receive this marker; failed storage/evaluation never does.
