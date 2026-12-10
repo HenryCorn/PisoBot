@@ -616,8 +616,9 @@ class LogAndConfigTests(unittest.TestCase):
         self.assertEqual(configs["pisobot"].locks(), ["requirements.lock", "requirements-extract.lock"])
         self.assertTrue(configs["pisobot"].require_hashes)
         self.assertTrue(configs["pisobot"].only_binary)
-        self.assertEqual(configs["flightwatch"].install_mode, "lock-or-pyproject")
-        self.assertFalse(configs["flightwatch"].require_hashes)
+        self.assertEqual(configs["flightwatch"].install_mode, "lock")
+        self.assertTrue(configs["flightwatch"].require_hashes)
+        self.assertTrue(configs["flightwatch"].only_binary)
 
     def test_repository_locks_match_direct_requirements_and_controller_rules(self):
         repo = pathlib.Path(__file__).resolve().parents[3]
