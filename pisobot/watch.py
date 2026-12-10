@@ -68,7 +68,7 @@ class Watcher:
                     started_at, time.monotonic() - started, success,
                     source_stats, user_stats, waf.metrics_snapshot(),
                 )
-            except OSError as ex:
+            except Exception as ex:  # metrics must never fail a rental cycle
                 log.error("Metrics write failed (%s)", type(ex).__name__)
 
     def _cycle(self, kind, stop_event, dry_run, chat_id, source_stats, user_stats):
@@ -268,7 +268,7 @@ class Watcher:
     def _set_metrics_listener_up(self, up):
         try:
             self._metrics_writer.set_listener_up(up)
-        except OSError as ex:
+        except Exception as ex:  # metrics must never stop the listener
             log.error("Metrics write failed (%s)", type(ex).__name__)
 
     def serve(self, stop_event, poll):
