@@ -9,12 +9,30 @@ import random
 import signal
 import threading
 import time
+from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
 from . import archive, cache, config, d1, main as pipeline, metrics as app_metrics, net, sweep, telegram, users, waf
 
 log = logging.getLogger(__name__)
+LONDON = ZoneInfo("Europe/London")
+
+
+def interval_minutes(now=None):
+    """Adaptive UK watch cadence: faster during Mon-Sat agent upload hours (08:00-19:00),
+    gentler overnight (23:00-07:00), keeping daily portal load nearly neutral."""
+    base = float(config.WATCH_INTERVAL_MIN)
+    moment = now or dt.datetime.now(LONDON)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(LONDON)
+    if moment.hour >= 23 or moment.hour < 7:
+        offpeak = getattr(config, "WATCH_OFFPEAK_INTERVAL_MIN", None)
+        return float(offpeak) if offpeak is not None else min(30.0, round(base * 1.6, 2))
+    if moment.weekday() < 6 and 8 <= moment.hour < 19:
+        peak = getattr(config, "WATCH_PEAK_INTERVAL_MIN", None)
+        return float(peak) if peak is not None else max(8.0, round(base * 2 / 3, 2))
+    return base
 
 
 def _meta(name):
@@ -36,6 +54,9 @@ class Watcher:
             raise ValueError("VPS watch supports " + ", ".join(pipeline.LOCAL_RENTAL_SOURCES) + " only")
         if config.WATCH_INTERVAL_MIN <= 0 or config.WATCH_FAILURE_LIMIT < 1:
             raise ValueError("Watch interval and failure limit must be positive")
+        if any(v is not None and v <= 0
+               for v in (config.WATCH_PEAK_INTERVAL_MIN, config.WATCH_OFFPEAK_INTERVAL_MIN)):
+            raise ValueError("Adaptive watch intervals must be positive when set")
         self.verbose = verbose
         self.pending = queue.Queue(maxsize=1)
         self.guard = threading.Lock()
@@ -334,7 +355,7 @@ class Watcher:
                 finally:
                     with self.guard:
                         self.running = False
-                next_cycle = time.monotonic() + config.WATCH_INTERVAL_MIN * 60 * random.uniform(0.75, 1.25)
+                next_cycle = time.monotonic() + interval_minutes() * 60 * random.uniform(0.75, 1.25)
         finally:
             stop_event.set()
             listener.join(timeout=40)

@@ -122,6 +122,7 @@ class Listing:
     route: Optional[str] = None       # e.g. "Overground → Elizabeth line"
     station: Optional[str] = None     # first station boarded
     walk_minutes: Optional[int] = None
+    commute_cost_monthly: Optional[int] = None
     crime_score: Optional[int] = None
     crime_percentile: Optional[float] = None
 
@@ -176,6 +177,11 @@ class Listing:
     @property
     def price_per_m2(self):
         return self.full_value / self.floor_area_m2 if self.full_value and self.floor_area_m2 else None
+
+    @property
+    def rent_per_m2(self):
+        return (self.rent / self.floor_area_m2
+                if self.tenure == "rent" and self.rent and self.floor_area_m2 else None)
 
     @property
     def feature_tags(self):
@@ -263,6 +269,7 @@ class Listing:
             "lease": self.lease_years, "council_tax": self.council_tax, "floor": self.floor,
             "warnings": self.warnings,
             "floorplan": self.floorplan, "area_m2": self.floor_area_m2, "price_per_m2": self.price_per_m2,
+            "rent_per_m2": self.rent_per_m2, "commute_cost": self.commute_cost_monthly,
             "walk": self.walk_minutes, "crime_percentile": self.crime_percentile,
             "area": self.area_name, "features": self.feature_tags,
             "match_score": self.match_score, "deal_tag": self.deal_tag,

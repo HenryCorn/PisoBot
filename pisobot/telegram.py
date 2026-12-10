@@ -176,9 +176,10 @@ def move_in_line(l):
 
 
 def facts_line(l):
+    per_m2 = l.rent_per_m2 if l.tenure == "rent" else l.price_per_m2
     area = f" ({l.floor_area_m2:g} m²" if l.floor_area_m2 else ""
     if area:
-        area += (f" · {_money(l.price_per_m2)}/m²" if l.price_per_m2 else "") + ")"
+        area += (f" · {_money(per_m2)}/m²" if per_m2 else "") + ")"
     lease = "📜 Lease: TBC" if l.lease_years is None else f"📜 <b>{l.lease_years}y lease</b>"
     if l.lease_years is not None and l.lease_years < config.SHORT_LEASE_YEARS:
         lease += " ⚠️"
@@ -196,7 +197,9 @@ def commute_line(l):
     first = f"{walk} {l.station or 'boarding point TBC'}"
     route = f" → {l.route[:160]}" if l.route else ""
     minutes = f"{l.travel_minutes}m" if l.travel_minutes is not None else "TBC"
-    return f"🚇 <b>{minutes}</b> to {e(config.TARGET_NAME)} <i>({e(first + route)})</i>"
+    fare_cost = getattr(l, "commute_cost_monthly", None)
+    fare = "" if fare_cost is None else (" · £0 fare" if fare_cost == 0 else f" · ~£{fare_cost}/mo fare")
+    return f"🚇 <b>{minutes}</b> to {e(config.TARGET_NAME)} <i>({e(first + route)})</i>{fare}"
 
 
 def crime_label(l):
@@ -235,6 +238,9 @@ def format_listing(l, reason="new", rank=None, flags=""):
         tags.append(f"✨ <b>{l.match_score}% Match</b>{reason_txt}")
     tags.append("🛡️ Crime: " + crime_label(l))
     tags += l.feature_tags
+    for flag in getattr(l, "red_flags", None) or ():
+        if flag not in tags:
+            tags.append(flag)
     if getattr(l, "deal_tag", None):
         tags.append(l.deal_tag)
     if getattr(l, "rent_savings", None):

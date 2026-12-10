@@ -10,10 +10,11 @@ def cost_scale(l):
 
 
 def score(l):
-    """Lower is better. Weighted mix of cost, commute friction, and crime, adjusted by taste."""
+    """Lower is better. Weighted mix of cost (incl. known commute fares), commute friction, and crime."""
     w = config.RANK_WEIGHTS
     commute = l.commute_friction if getattr(l, "commute_friction", None) is not None else (l.travel_minutes or 0)
-    s = (w["cost"] * l.monthly_cost / cost_scale(l)
+    commute_fare = getattr(l, "commute_cost_monthly", None) or 0
+    s = (w["cost"] * (l.monthly_cost + commute_fare) / cost_scale(l)
          + w["travel"] * commute / config.MAX_TRAVEL_MINUTES
          + w["crime"] * (l.crime_score or 0) / config.MAX_CRIME_SCORE)
     if l.tenure == "sale" and (l.deposit or 0) > config.PREFERRED_DEPOSIT:

@@ -226,6 +226,35 @@ def advert(key):
     return rows[0] if rows else None
 
 
+def local_rent_median(lat, lng, bedrooms, exclude_key=None, radius_km=1.2, min_samples=6):
+    """Median advertised monthly rent of nearby active same-bedroom adverts in the archive."""
+    if not enabled() or lat is None or lng is None or bedrooms is None:
+        return None
+    dlat = radius_km / 111.2
+    cos_lat = max(0.2, math.cos(math.radians(lat)))
+    dlng = radius_km / (111.2 * cos_lat)
+    with _db() as db:
+        rows = db.execute(
+            "SELECT key, rent, lat, lng FROM adverts"
+            " WHERE status = 'active' AND bedrooms = ? AND rent IS NOT NULL"
+            " AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
+            (int(bedrooms), lat - dlat, lat + dlat, lng - dlng, lng + dlng),
+        ).fetchall()
+    rents = []
+    for row in rows:
+        if exclude_key and row["key"] == exclude_key:
+            continue
+        dy = (lat - row["lat"]) * 111.2
+        dx = (lng - row["lng"]) * 111.2 * cos_lat
+        if math.hypot(dx, dy) <= radius_km and row["rent"] > 0:
+            rents.append(float(row["rent"]))
+    if len(rents) < min_samples:
+        return None
+    rents.sort()
+    mid = len(rents) // 2
+    return (rents[mid - 1] + rents[mid]) / 2 if len(rents) % 2 == 0 else rents[mid]
+
+
 # ---------- verdicts ----------
 
 def _context(settings, data):
