@@ -316,22 +316,33 @@ def locked():
     return run_lock() if os.environ.get("STORAGE") == "local" else contextlib.nullcontext()
 
 
-def fetch_sources(selected, stop_event=None, failure_details=None):
+def fetch_sources(selected, stop_event=None, failure_details=None, source_stats=None):
     """Every selected portal once: (listings, failed source names)."""
     listings, failures = [], []
     for name in selected:
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError("PisoBot is stopping")
+        started = time.monotonic()
+        failed = False
         try:
             got = SOURCES[name].fetch()
             print(f"[{name}] {len(got)} listings")
             listings += got
+            if source_stats is not None:
+                entry = source_stats.setdefault(name, {"listings": 0, "failed": False, "duration": 0.0})
+                entry["listings"] += len(got)
         except Exception as ex:
+            failed = True
             summary = net.sanitize_error(ex)
             failures.append(name)
             if isinstance(failure_details, dict):
                 failure_details[name] = summary
             print(f"[{name}] FAILED ({summary})", file=sys.stderr)
+        finally:
+            if source_stats is not None:
+                entry = source_stats.setdefault(name, {"listings": 0, "failed": False, "duration": 0.0})
+                entry["failed"] = entry["failed"] or failed
+                entry["duration"] += time.monotonic() - started
     return listings, failures
 
 

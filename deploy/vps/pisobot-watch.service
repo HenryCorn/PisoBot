@@ -13,6 +13,9 @@ EnvironmentFile=/etc/pisobot/pisobot.env
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=STORAGE=local
+Environment=PISOBOT_METRICS_DIR=/run/pisobot-metrics
+RuntimeDirectory=pisobot-metrics
+RuntimeDirectoryMode=0755
 Environment=PISOBOT_STATE_DIR=/var/lib/pisobot
 StateDirectory=pisobot
 StateDirectoryMode=0700

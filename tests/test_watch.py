@@ -51,6 +51,45 @@ class WatchTests(unittest.TestCase):
         self.text = self.enterContext(patch.object(telegram, "send_text"))
         self.watcher = watch.Watcher(["rm"])
 
+    def test_failed_cycle_writes_metrics_without_chat_ids_or_listing_data(self):
+        chat_id = "CHAT_ID_METRIC_SENTINEL"
+        listing_text = "LISTING_TEXT_METRIC_SENTINEL"
+        listing_url = "https://listing-metric-sentinel.example/private"
+        self.fetch.side_effect = RuntimeError(f"{listing_text} {listing_url}")
+        with tempfile.TemporaryDirectory() as metrics_dir, \
+                patch.dict(os.environ, {"PISOBOT_METRICS_DIR": metrics_dir}), \
+                patch.object(users, "everyone", return_value=[
+                    users.User(chat_id, "configured-label", True, {})
+                ]):
+            with self.assertRaises(RuntimeError):
+                self.watcher.cycle()
+
+            text = (Path(metrics_dir) / "pisobot.prom").read_text(encoding="utf-8")
+            self.assertIn("pisobot_cycle_success 0", text)
+            self.assertIn("pisobot_cycle_last_run_timestamp_seconds ", text)
+            self.assertIn('pisobot_source_failed{source="rm"} 1', text)
+            self.assertIn('pisobot_matches{user="configured-label"} 0', text)
+            for secret in (chat_id, listing_text, listing_url):
+                self.assertNotIn(secret, text)
+
+    def test_telegram_listener_metric_tracks_serve_lifecycle(self):
+        stop = threading.Event()
+        with tempfile.TemporaryDirectory() as metrics_dir, \
+                patch.dict(os.environ, {"PISOBOT_METRICS_DIR": metrics_dir}), \
+                patch("pisobot.metrics.build_sha", return_value=None):
+            path = Path(metrics_dir) / "pisobot.prom"
+
+            def finish_cycle(*args, **kwargs):
+                self.assertIn("pisobot_telegram_listener_up 1",
+                              path.read_text(encoding="utf-8"))
+                stop.set()
+                return {"matches": 0}
+
+            with patch.object(self.watcher, "cycle", side_effect=finish_cycle):
+                self.watcher.serve(stop, lambda request_run, event: event.wait(timeout=5))
+
+            self.assertIn("pisobot_telegram_listener_up 0", path.read_text(encoding="utf-8"))
+
     def test_baseline_then_new_and_drop_survive_restart_without_duplicates(self):
         self.watcher.cycle()
         self.send.assert_not_called()

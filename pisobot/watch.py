@@ -12,7 +12,7 @@ import time
 
 from requests import RequestException
 
-from . import archive, cache, config, d1, main as pipeline, net, sweep, telegram, users, waf
+from . import archive, cache, config, d1, main as pipeline, metrics as app_metrics, net, sweep, telegram, users, waf
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ class Watcher:
         self.pending = queue.Queue(maxsize=1)
         self.guard = threading.Lock()
         self.running = False
+        self._metrics_writer = app_metrics.Writer()
 
     def request_run(self, kind, chat_id=None):
         """chat_id: who asked for a report; None is the owner. Scans always cover everyone."""
@@ -52,6 +53,25 @@ class Watcher:
             return True
 
     def cycle(self, kind="rentals", stop_event=None, dry_run=False, chat_id=None):
+        started_at = time.time()
+        started = time.monotonic()
+        source_stats = {}
+        user_stats = {}
+        success = False
+        try:
+            result = self._cycle(kind, stop_event, dry_run, chat_id, source_stats, user_stats)
+            success = True
+            return result
+        finally:
+            try:
+                self._metrics_writer.record_cycle(
+                    started_at, time.monotonic() - started, success,
+                    source_stats, user_stats, waf.metrics_snapshot(),
+                )
+            except Exception as ex:  # metrics must never fail a rental cycle
+                log.error("Metrics write failed (%s)", type(ex).__name__)
+
+    def _cycle(self, kind, stop_event, dry_run, chat_id, source_stats, user_stats):
         """Share identical portal searches, then apply each person's criteria and delivery."""
         people = users.everyone()
         report_chat = str(chat_id) if chat_id is not None else people[0].chat_id
@@ -73,7 +93,8 @@ class Watcher:
                         cache.put("rent_search", source, {})
                 source_errors = {}
                 with users.criteria(params):
-                    prefetched = pipeline.fetch_sources(self.sources, stop_event, failure_details=source_errors)
+                    prefetched = pipeline.fetch_sources(
+                        self.sources, stop_event, failure_details=source_errors, source_stats=source_stats)
                 for failed_source in prefetched[1]:
                     detail = source_errors.get(failed_source)
                     add_stage(f"fetch_sources[{failed_source}]: {detail}" if detail
@@ -84,6 +105,8 @@ class Watcher:
                 for person in group:
                     if not person.owner and users.get(person.chat_id) is None:
                         continue
+                    metric_label = app_metrics.user_label(person)
+                    metric_user = user_stats.setdefault(metric_label, {"matches": 0, "alerts": 0})
                     try:
                         with users.use(person), users.criteria(person.params):
                             result = self._person_cycle(kind if person.chat_id == report_chat else "rentals",
@@ -92,6 +115,10 @@ class Watcher:
                     except InterruptedError:
                         raise
                     except Exception as ex:
+                        partial = getattr(ex, "pisobot_delivery_result", None)
+                        if isinstance(partial, dict):
+                            metric_user["matches"] += int(partial.get("matches", 0))
+                            metric_user["alerts"] += int(partial.get("sent", 0))
                         stage = "alert_delivery" if hasattr(ex, "pisobot_delivery_result") else "person_cycle"
                         who = person.label or person.chat_id or "owner"
                         summary = net.sanitize_error(ex)
@@ -100,6 +127,8 @@ class Watcher:
                         errors.append(ex)
                         totals["complete"] = False
                         continue
+                    metric_user["matches"] += int(result.get("matches", 0))
+                    metric_user["alerts"] += int(result.get("sent", 0))
                     who = person.label or person.chat_id or "owner"
                     totals["people"][person.label] = result["matches"]
                     totals["matches"] += result["matches"]
@@ -236,6 +265,12 @@ class Watcher:
             else:
                 _put_meta("watch_warned", "1")
 
+    def _set_metrics_listener_up(self, up):
+        try:
+            self._metrics_writer.set_listener_up(up)
+        except Exception as ex:  # metrics must never stop the listener
+            log.error("Metrics write failed (%s)", type(ex).__name__)
+
     def serve(self, stop_event, poll):
         poll_errors = []
 
@@ -248,9 +283,11 @@ class Watcher:
                 log.error("Telegram polling stopped (%s)", net.sanitize_error(ex))
                 poll_errors.append(type(ex).__name__)
                 stop_event.set()
+                self._set_metrics_listener_up(False)
 
         listener = threading.Thread(target=listen, name="telegram", daemon=True)
         listener.start()
+        self._set_metrics_listener_up(listener.is_alive() and not stop_event.is_set())
         next_cycle = time.monotonic()
         try:
             while not stop_event.is_set():
@@ -290,6 +327,7 @@ class Watcher:
         finally:
             stop_event.set()
             listener.join(timeout=40)
+            self._set_metrics_listener_up(listener.is_alive())
         if poll_errors:
             raise RuntimeError("Telegram listener failed; service restart required")
 
