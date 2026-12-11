@@ -23,7 +23,7 @@ import time
 
 import requests
 
-from . import archive, config, d1, dashboard, net, renter, status as reports, tgtext, tracker, users
+from . import archive, config, d1, dashboard, net, renter, signals, status as reports, tgtext, tracker, users
 
 LOG = logging.getLogger(__name__)
 OFFSET_KEY = "telegram_update_offset"
@@ -743,6 +743,7 @@ class Handler:
                 d1.query("INSERT OR IGNORE INTO hidden_dev (lat, lng) VALUES (?, ?)", *coords)
             label = ACTIVE_LABELS[action]
             markup = _update_keyboard(markup, action, sid)
+            signals.log_action(users.current_chat() or users.owner_chat(), listing["key"], action)
         self._edit_markup(message, markup)
         answer(label)
 

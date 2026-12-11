@@ -92,6 +92,7 @@ class Listing:
     # Facts the portals already publish (private rent)
     first_listed: Optional[str] = None           # ISO date the portal first showed the advert
     exclusive: Optional[bool] = None             # OnTheMarket details "exclusive" flag (meaning unverified; logged only)
+    signals: list = field(default_factory=list)  # opportunity signals (signals.py), at most two, as dicts; empty unless SIGNALS=1
     first_listed_at: Optional[str] = None        # full ISO timestamp of that, when the portal gives one
     update_reason: Optional[str] = None          # "added", "reduced" or "added_or_reduced"
     update_date: Optional[str] = None            # ISO date of that update

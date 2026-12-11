@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import archive, cache, config, d1, main as pipeline, metrics as app_metrics, net, sweep, telegram, timing, users, waf
+from . import (archive, cache, config, d1, main as pipeline, metrics as app_metrics, net, signals, sweep, telegram, timing,
+               users, waf)
 
 log = logging.getLogger(__name__)
 LONDON = ZoneInfo("Europe/London")
@@ -207,6 +208,10 @@ class Watcher:
                 timing.purge_expired()   # 30-day retention also runs after incomplete cycles
             except Exception as ex:
                 log.warning("timing: retention failed (%s)", net.sanitize_error(ex))
+        try:
+            signals.flush()              # after releasing the run lock; optional, bounded telemetry
+        except Exception as ex:
+            log.warning("signals: flush failed (%s)", net.sanitize_error(ex))
         if errors:
             try:
                 errors[0].pisobot_cycle_stages = list(stage_failures)
