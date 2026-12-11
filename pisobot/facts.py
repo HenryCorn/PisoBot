@@ -1,4 +1,4 @@
-"""Optional EPC facts about an alerted home, delivered AFTER the alert.
+"""Optional EPC and floorplan facts about an alerted home, delivered AFTER the alert.
 
 The alert goes out exactly as the release sends it. Nothing here exists in the path before Telegram accepts a card or before its
 receipt and acknowledgement are written. `_run` keeps the accepted message id in a local variable and, after its own receipts,
@@ -55,14 +55,19 @@ CREATE TABLE IF NOT EXISTS facts_replies (
     PRIMARY KEY (chat_id, key, message_id));
 """
 PAYLOAD_FIELDS = ("source", "id", "url", "address", "bedrooms", "scheme", "tenure", "rent", "studio", "floor_area_m2",
-                  "full_postcode", "description", "lat", "lng")
+                  "floorplan", "full_postcode", "description", "lat", "lng")
 _buffer, _buffer_lock = [], threading.Lock()
 BUFFER_LIMIT = 500
 
 
+def floorplan_enabled():
+    from . import floorplan
+    return floorplan.enabled()
+
+
 def enabled():
-    """EPC facts enabled (environment checks only, no I/O)."""
-    return epc.enabled()
+    """Any optional facts source enabled (environment checks only, no I/O)."""
+    return epc.enabled() or floorplan_enabled()
 
 
 def _now():
@@ -88,7 +93,7 @@ def capture(listing, result, chat_id, now=None):
         return None
     if type(message_id) is not int or listing.tenure != "rent":
         return None
-    if not (listing.floor_area_m2 or getattr(listing, "full_postcode", None) or listing.postcode_full):
+    if not (listing.floorplan or listing.floor_area_m2 or getattr(listing, "full_postcode", None) or listing.postcode_full):
         return None
     payload = {name: getattr(listing, name, None) for name in PAYLOAD_FIELDS}
     payload["description"] = (payload["description"] or "")[:400]
@@ -184,12 +189,15 @@ def _listing(payload):
     return Listing(**{k: v for k, v in json.loads(payload).items() if k in names})
 
 
-def compute(listing, deadline, epc_client=None, store=None, now=None):
-    """Establish EPC facts for one recipient's card snapshot, in place, within a deadline."""
+def compute(listing, deadline, epc_client=None, store=None, now=None, floorplan_reader=None):
+    """Establish optional facts for one recipient's card snapshot, in place, within a deadline."""
     token = budget.DEADLINE.set(deadline)
     try:
         if listing.floor_area_m2:
             epc.note_portal_area(listing, store, now)
+        if floorplan_enabled() or floorplan_reader is not None:
+            from . import floorplan
+            floorplan.annotate(listing, floorplan_reader)
         if epc.enabled() or epc_client is not None:
             epc.annotate(listing, epc_client)
         if listing.floor_area_m2:
@@ -219,6 +227,8 @@ def _housekeeping(now):
                    (_stamp(now - EXPIRY), MAX_ATTEMPTS))
         db.execute("DELETE FROM facts_replies WHERE sent_at < ?", (_stamp(now - REPLY_MEMORY),))
     epc.purge_expired(now)
+    from . import floorplan
+    floorplan.purge_expired(now)
 
 
 def _candidate(now, skipped):
@@ -260,7 +270,8 @@ def _record_sent(row, now):
         db.execute("UPDATE facts_wanted SET state = 'done', lease_until = NULL WHERE id = ?", (row["id"],))
 
 
-def run_step(now=None, seconds=None, send=None, clock=time.monotonic, epc_client=None, store=None, active=None, hidden=None):
+def run_step(now=None, seconds=None, send=None, clock=time.monotonic, epc_client=None, store=None, active=None, hidden=None,
+             floorplan_reader=None):
     """One best-effort pass over the queue within `seconds`; never raises. Returns {'rows', 'sent', 'dropped', 'waiting'}."""
     import concurrent.futures as futures
     from . import telegram
@@ -305,7 +316,7 @@ def run_step(now=None, seconds=None, send=None, clock=time.monotonic, epc_client
         stats["rows"] += 1
         limit = min(deadline, clock() + ROW_SECONDS)
         pool = futures.ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(compute, listing, limit, epc_client, store, now)
+        future = pool.submit(compute, listing, limit, epc_client, store, now, floorplan_reader=floorplan_reader)
         try:
             future.result(timeout=max(0.1, limit - clock()))
         except Exception as ex:                                # slow or failing: back to 'wanted' (the attempt stays counted)

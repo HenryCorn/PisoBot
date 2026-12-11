@@ -1,7 +1,7 @@
-"""The optional G2 facts feature's OWN SQLite file: `facts.db` beside the main database, never inside it.
+"""The optional G2/G6 facts feature's OWN SQLite file: `facts.db` beside the main database, never inside it.
 
 Everything the feature stores lives here: the queue of facts wanted, the replies already sent, certificates and postcode
-summaries, comparables and usage counters. A lock this file's writers hold can therefore never touch the
+summaries, comparables, floorplan readings and usage counters. A lock this file's writers hold can therefore never touch the
 main process's receipt or acknowledgement writes, and deleting the one file erases everything the feature has stored.
 Importing this module does nothing: no file is created until a store is actually used.
 """
