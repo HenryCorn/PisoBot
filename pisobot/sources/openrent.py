@@ -175,6 +175,30 @@ def _listing(card, row):
     return private_rent_costs(listing)
 
 
+def _early_bird_listing(row):
+    """Fallback index-only listing when /search/propertiesbyid omits a <24h Early-Bird ID."""
+    studio = bool(row.get("isstudio"))
+    bedrooms = int(row["bedrooms"])
+    if bedrooms < min_bedrooms() or not config.RENT_MIN <= row["prices"] <= config.MAX_RENT:
+        return None
+    identifier = str(row["PROPERTYIDS"])
+    first_listed, first_listed_at = _listed_times(row.get("dateFirstListedMs"))
+    kind = "Studio Flat" if studio else f"{bedrooms} Bed Flat"
+    description = f"{kind}. Early-Bird (<24h on OpenRent)."
+    if row["bills"]:
+        description += " Bills included."
+    listing = Listing(
+        source="orent", id=identifier, url=f"{BASE}/{identifier}",
+        address=f"OpenRent #{identifier}", bedrooms=bedrooms, studio=studio,
+        scheme=PRIVATE_RENT, tenure="rent", rent=float(row["prices"]),
+        lat=row["PROPERTYLISTLATITUDES"], lng=row["PROPERTYLISTLONGITUDES"],
+        image=None, images=[], description=description,
+        first_listed=first_listed, first_listed_at=first_listed_at,
+        update_reason="added", update_date=first_listed,
+    )
+    return private_rent_costs(listing)
+
+
 def _cards(identifiers):
     cards = json.loads(waf.page(f"{BASE}/search/propertiesbyid",
                                 params=[("ids", identifier) for identifier in identifiers]))
@@ -201,18 +225,21 @@ def _search_snapshot():
         cards = _cards([row["PROPERTYIDS"] for row in batch])
         by_id = {str(card.get("id")): card for card in cards}
         wanted = {str(row["PROPERTYIDS"]) for row in batch}
-        if by_id and set(by_id) < wanted and len(by_id) == len(cards):
-            missing = [row["PROPERTYIDS"] for row in batch if str(row["PROPERTYIDS"]) not in by_id]
+        required = {str(row["PROPERTYIDS"]) for row in batch if not row.get("early_bird")}
+        if by_id and set(by_id) <= wanted and not (required <= set(by_id)) and len(by_id) == len(cards):
+            missing = [row["PROPERTYIDS"] for row in batch
+                       if not row.get("early_bird") and str(row["PROPERTYIDS"]) not in by_id]
             print(f"OpenRent card endpoint omitted {missing}; retrying only those IDs once", file=sys.stderr)
             cards += _cards(missing)
             by_id = {str(card.get("id")): card for card in cards}
-        if set(by_id) != wanted or len(by_id) != len(cards):
+        if not (required <= set(by_id) <= wanted) or len(by_id) != len(cards):
             raise _MetadataMismatch(
                 f"OpenRent card IDs inconsistent in batch {start // PAGE_SIZE + 1}: "
-                f"missing={sorted(wanted - set(by_id))}, unexpected={sorted(set(by_id) - wanted)}, "
+                f"missing={sorted(required - set(by_id))}, unexpected={sorted(set(by_id) - wanted)}, "
                 f"duplicates={len(cards) - len(by_id)}")
         for row in batch:
-            listing = _listing(by_id[str(row["PROPERTYIDS"])], row)
+            card = by_id.get(str(row["PROPERTYIDS"]))
+            listing = _listing(card, row) if card is not None else _early_bird_listing(row)
             if listing:
                 out.append(listing)
     return out
@@ -300,6 +327,11 @@ def _details(html, identifier, early_bird=False, fallback_rent=None):
                       if node.tag == "link" and node.attrs.get("rel") == "canonical"), "")
     if urlsplit(canonical).hostname != "www.openrent.co.uk" or urlsplit(canonical).path.rstrip("/").split("/")[-1] != identifier:
         raise ValueError("OpenRent detail has no matching property ID")
+    heading = next((text(node.plain()) for node in nodes if node.tag == "h1"), "")
+    address = heading.split(",", 1)[-1].strip() if "," in heading else ""
+    let_agreed = bool(re.search(r"\bthis property has already been let\b", html, re.I)
+                      or any(text(node.plain()).lower() == "let agreed"
+                             for node in nodes if node.tag in ("span", "div", "strong")))
     cells = {}
     for node in nodes:
         if node.tag == "tr":
@@ -314,7 +346,7 @@ def _details(html, identifier, early_bird=False, fallback_rent=None):
         if early_bird and re.search(r"\bearly[\s-]*bird\b|\bfirst\s+\d+\s+hours\b|\bexclusive\s+access\b", html, re.I):
             rent = (money(cells["Rent PCM"].plain()) if "Rent PCM" in cells else None) or fallback_rent
             if rent:
-                return {"description": "", "rent": rent,
+                return {"description": heading, "address": address, "let_agreed": let_agreed, "rent": rent,
                         "deposit": money(cells["Deposit"].plain()) if "Deposit" in cells else None,
                         "available": _available(text(cells["Available From"].plain())) if "Available From" in cells else None,
                         "floor_area_m2": None, "images": images, "locked": True}
@@ -322,6 +354,8 @@ def _details(html, identifier, early_bird=False, fallback_rent=None):
     rent = money(cells["Rent PCM"].plain()) if "Rent PCM" in cells else None
     if not rent:
         raise ValueError("OpenRent detail has no monthly rent")
+    if heading:
+        description = f"{heading}. {description}"
     bills = cells.get("Bills Included")
     if bills:
         classes = " ".join(node.attrs.get("class", "") for node in bills.nodes())
@@ -329,7 +363,7 @@ def _details(html, identifier, early_bird=False, fallback_rent=None):
             description += " Bills not included."
         elif "text-success" in classes:
             description += " Bills included."
-    return {"description": description, "rent": rent,
+    return {"description": description, "address": address, "let_agreed": let_agreed, "rent": rent,
             "deposit": money(cells["Deposit"].plain()) if "Deposit" in cells else None,
             "available": _available(text(cells["Available From"].plain())) if "Available From" in cells else None,
             "floor_area_m2": detail_fields(description).get("floor_area_m2"), "images": images}
@@ -370,6 +404,10 @@ def refine(listing):
             cache.put("orent_detail", listing.id, {
                 "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "details": details,
                 "search_rent": listing.rent, "search_bills_kind": _bills_kind(listing)})
+    if details.get("let_agreed"):
+        return False
+    if details.get("address") and listing.address.startswith("OpenRent #"):
+        listing.address = details["address"]
     listing.rent = details["rent"]
     if not config.RENT_MIN <= listing.rent <= config.MAX_RENT:
         return False

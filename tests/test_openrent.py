@@ -129,6 +129,38 @@ class OpenRentTests(unittest.TestCase):
             self.assertTrue(openrent.refine(home))
         self.assertIsNotNone(cache.get("orent_detail", "700099"))
 
+    def test_early_bird_omitted_from_metadata_batch_never_fails_search_and_refines_address(self):
+        recent_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000) - 2 * 3600 * 1000
+        rows = [index_row(700001), index_row(3141512, prices=1500, dateFirstListedMs=recent_ms)]
+        with patch.object(net, "page", side_effect=[index_html(rows), json.dumps([card(700001)])]) as page:
+            homes = openrent.search()
+        self.assertEqual([h.id for h in homes], ["3141512", "700001"])
+        self.assertEqual(page.call_count, 2)
+        eb = homes[0]
+        self.assertEqual((eb.address, eb.rent, eb.bedrooms), ("OpenRent #3141512", 1500.0, 1))
+        self.assertIn("Early-Bird (<24h", eb.description)
+
+        # All-early-bird batch returning [] also succeeds without failing the source
+        only_eb = [index_row(3141512, prices=1500, dateFirstListedMs=recent_ms)]
+        with patch.object(net, "page", side_effect=[index_html(only_eb), "[]"]) as page:
+            self.assertEqual([h.id for h in openrent.search()], ["3141512"])
+            self.assertEqual(page.call_count, 2)
+
+        # Detail page populates street + outcode from <h1> and rejects Let Agreed cleanly
+        eb_detail = detail_html(identifier=3141512, rent=1500).replace(
+            "<body>", "<body><h1>1 Bed Flat, Finchley Road, NW11</h1>")
+        with patch.object(net, "page", return_value=eb_detail):
+            self.assertTrue(openrent.refine(eb))
+        self.assertEqual((eb.address, eb.outcode), ("Finchley Road, NW11", "NW11"))
+
+        let_eb = openrent._early_bird_listing({**index_row(3141513, prices=1500, dateFirstListedMs=recent_ms),
+                                               "early_bird": True})
+        let_html = detail_html(identifier=3141513, rent=1500).replace(
+            "<body>", '<body><span class="badge">Let Agreed</span><h1>1 Bed Flat, Finchley Road, NW11</h1>')
+        with patch.object(net, "page", return_value=let_html):
+            self.assertFalse(openrent.refine(let_eb))
+            self.assertFalse(let_eb.detail_unavailable)
+
     def test_card_exclusions_even_if_index_is_misclassified(self):
         titles = ["Studio Flat, Road, W1", "Room in a Shared Flat, Road, W1",
                   "1 Bed Flat, Road, W1 - students only", "1 Bed Retirement Flat, Road, W1"]
