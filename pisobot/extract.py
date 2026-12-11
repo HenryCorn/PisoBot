@@ -211,7 +211,8 @@ class Decision:
 def build_input(listing):
     """The only text ever sent: advert text plus public listing fields. No address, name or settings."""
     fields = [("Portal", {"rm": "Rightmove", "otmr": "OnTheMarket", "orent": "OpenRent", "sr": "SpareRoom",
-                          "zp": "Zoopla"}.get(listing.source, "other")),
+                          "zp": "Zoopla", "fx": "Foxtons", "gt": "Gumtree", "dx": "Dexters",
+                          "stbr": "Share to Buy", "lqr": "L&Q"}.get(listing.source, "other")),
               ("Listed scheme", listing.scheme),
               ("Bedrooms", listing.bedrooms),
               ("Rent per month (GBP)", None if listing.rent is None else round(listing.rent)),

@@ -11,7 +11,7 @@ from .models import LONDON_AREAS
 
 
 METRICS_ENV = "PISOBOT_METRICS_DIR"
-_SOURCES = frozenset({"rm", "otmr", "orent", "stbr", "lqr", "sr"})
+_SOURCES = frozenset({"rm", "otmr", "orent", "stbr", "lqr", "sr", "fx", "gt", "dx"})
 _REASONS = frozenset({
     "all_in_cap", "area_excluded", "area_outside", "beds", "changes", "cost", "crime",
     "deferred", "details", "duplicate", "duplicate_id", "enrichment", "furnishing", "hidden",
