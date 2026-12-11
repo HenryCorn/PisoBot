@@ -39,6 +39,7 @@ import base64
 import contextlib
 import datetime as dt
 import hashlib
+import ipaddress
 import io
 import json
 import logging
@@ -289,8 +290,35 @@ def _check_url(url):
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("not an http(s) image url")
-    if not ALLOW_LOCAL_HOSTS and re.fullmatch(r"[\d.:]+|localhost", parts.hostname):
-        raise ValueError("image host is an address")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("image url must not contain credentials")
+    if ALLOW_LOCAL_HOSTS:
+        return
+    host = parts.hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("image host is local")
+    try:
+        addresses = {
+            ipaddress.ip_address(answer[4][0].split("%", 1)[0])
+            for answer in socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80),
+                                             type=socket.SOCK_STREAM)
+        }
+    except (OSError, ValueError, IndexError, TypeError) as exc:
+        raise ValueError("image host could not be resolved") from exc
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("image host does not resolve exclusively to public addresses")
+
+
+def _check_response_peer(response):
+    if ALLOW_LOCAL_HOSTS:
+        return
+    try:
+        sock = response.raw._connection.sock
+        address = ipaddress.ip_address(sock.getpeername()[0].split("%", 1)[0])
+    except (AttributeError, OSError, ValueError, IndexError, TypeError) as exc:
+        raise ValueError("image server address could not be verified") from exc
+    if not address.is_global:
+        raise ValueError("image server connected to a non-public address")
 
 
 def _download_blocking(url, holder):
@@ -299,9 +327,11 @@ def _download_blocking(url, holder):
     current = url
     for _ in range(MAX_REDIRECTS + 1):
         _check_url(current)
-        response = net.session.get(current, stream=True, timeout=(5, 10), allow_redirects=False, verify=net.VERIFY)
+        response = net.session.get(current, stream=True, timeout=(5, 10), allow_redirects=False, verify=net.VERIFY,
+                                   proxies={"http": None, "https": None})
         holder["response"] = response
         try:
+            _check_response_peer(response)
             if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("Location"):
                 nxt = urljoin(current, response.headers["Location"])
                 if current.startswith("https://") and nxt.startswith("http://"):

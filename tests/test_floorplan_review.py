@@ -253,7 +253,9 @@ class DownloadTests(unittest.TestCase):
         self.enterContext(patch.object(floorplan.net, "session", requests.Session()))
 
     def test_a_good_image(self):
-        self.assertEqual(floorplan.download(f"{self.base}/ok"), png(100, 50))
+        with patch.object(floorplan.net.session, "get", wraps=floorplan.net.session.get) as get:
+            self.assertEqual(floorplan.download(f"{self.base}/ok"), png(100, 50))
+        self.assertEqual(get.call_args.kwargs["proxies"], {"http": None, "https": None})
 
     def test_a_trickling_server_is_cut_off_at_the_callers_deadline(self):
         started = time.monotonic()
@@ -292,6 +294,21 @@ class DownloadTests(unittest.TestCase):
             for url in ("http://127.0.0.1:9/a.png", "http://localhost/a.png", "file:///etc/passwd", "ftp://x/y.png"):
                 with self.assertRaises(ValueError):
                     floorplan.download(url)
+
+    def test_a_hostname_with_any_non_public_address_is_refused(self):
+        public = (floorplan.socket.AF_INET, floorplan.socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
+        private = (floorplan.socket.AF_INET, floorplan.socket.SOCK_STREAM, 6, "", ("10.0.0.8", 443))
+        with patch.object(floorplan, "ALLOW_LOCAL_HOSTS", False), \
+                patch.object(floorplan.socket, "getaddrinfo", return_value=[public, private]):
+            with self.assertRaisesRegex(ValueError, "exclusively to public"):
+                floorplan._check_url("https://images.example/plan.jpg")
+
+    def test_a_rebound_connection_to_a_non_public_address_is_refused(self):
+        response = SimpleNamespace(raw=SimpleNamespace(_connection=SimpleNamespace(
+            sock=SimpleNamespace(getpeername=lambda: ("10.0.0.8", 443)))))
+        with patch.object(floorplan, "ALLOW_LOCAL_HOSTS", False):
+            with self.assertRaisesRegex(ValueError, "connected to a non-public"):
+                floorplan._check_response_peer(response)
 
     def test_a_hung_read_does_not_block_a_reader(self):
         rd = new_reader(fetcher=lambda url: floorplan.download(url, seconds=0.4))

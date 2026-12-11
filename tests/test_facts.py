@@ -44,13 +44,14 @@ def flat_with_postcode(i=2, rent=1300):
 class CaptureTests(unittest.TestCase):
     def test_capture_does_no_io_and_keeps_only_what_a_fact_needs(self):
         l = flat_with_postcode()
+        l.floorplan = "https://images.example/plan.jpg"
         with patch.object(factsdb, "connect", side_effect=AssertionError("capture touched the database")):
             row = facts.capture(l, sent_card(77), OWNER, NOW)
         self.assertEqual((row["chat_id"], row["key"], row["message_id"]), (OWNER, "rm:2", 77))
         payload = json.loads(row["payload"])
         self.assertEqual(payload["full_postcode"], "N7 6DJ")
+        self.assertEqual(payload["floorplan"], l.floorplan)
         self.assertNotIn("images", payload)
-        self.assertNotIn("floorplan", payload)
 
     def test_nothing_to_reply_to_or_nothing_to_say_is_not_queued(self):
         l = flat_with_postcode()
