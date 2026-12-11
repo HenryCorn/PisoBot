@@ -390,6 +390,13 @@ def send_text(text, reply_markup=None, silent=False, loud=False):
     return result
 
 
+def send_reply(chat_id, message_id, text):
+    """A short, silent, threaded reply to an already-sent card (optional facts about the home, facts.py). Works whether the
+    card is a photo with a caption or a text message; if the card has gone Telegram still posts it (allow_sending_without_reply)."""
+    return _call("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", disable_web_page_preview="true",
+                 disable_notification="true", reply_to_message_id=message_id, allow_sending_without_reply="true")
+
+
 def send_photo_bytes(jpeg, caption="", reply_markup=None, loud=False):
     extra = {"loud": True} if loud else {}
     return _call("sendPhoto", files={"photo": ("top.jpg", jpeg, "image/jpeg")},

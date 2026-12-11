@@ -1,5 +1,6 @@
 """Single-process rental scheduler and Telegram long-polling service."""
 import argparse
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -7,14 +8,17 @@ import os
 import queue
 import random
 import signal
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import (archive, cache, config, d1, main as pipeline, metrics as app_metrics, net, signals, sweep, telegram, timing,
-               users, waf)
+from . import (archive, cache, config, d1, facts, main as pipeline, metrics as app_metrics, net, signals, sweep, telegram,
+               timing, users, waf)
 
 log = logging.getLogger(__name__)
 LONDON = ZoneInfo("Europe/London")
@@ -63,6 +67,8 @@ class Watcher:
         self.guard = threading.Lock()
         self.running = False
         self._metrics_writer = app_metrics.Writer()
+        self._facts_proc = None       # the supervised post-alert facts step (a child process), if one is running
+        self._facts_started = 0.0
 
     def request_run(self, kind, chat_id=None):
         """chat_id: who asked for a report; None is the owner. Scans always cover everyone."""
@@ -75,6 +81,7 @@ class Watcher:
             return True
 
     def cycle(self, kind="rentals", stop_event=None, dry_run=False, chat_id=None):
+        self.reap_facts()
         started_at = time.time()
         started = time.monotonic()
         source_stats = {}
@@ -85,6 +92,7 @@ class Watcher:
             success = True
             return result
         finally:
+            self.reap_facts()
             try:
                 self._metrics_writer.record_cycle(
                     started_at, time.monotonic() - started, success,
@@ -212,6 +220,11 @@ class Watcher:
             signals.flush()              # after releasing the run lock; optional, bounded telemetry
         except Exception as ex:
             log.warning("signals: flush failed (%s)", net.sanitize_error(ex))
+        if not dry_run:
+            try:
+                facts.flush()            # after releasing the run lock; the main process's only facts.db write
+            except Exception as ex:
+                log.warning("facts: queue flush failed (%s)", net.sanitize_error(ex))
         if errors:
             try:
                 errors[0].pisobot_cycle_stages = list(stage_failures)
@@ -241,6 +254,45 @@ class Watcher:
                 except RequestException as ex:
                     log.error("Healthcheck failed (%s)", net.sanitize_error(ex))
         return totals
+
+    def start_facts_step(self):
+        """After a cycle's sends are complete (never inside a sweep slice): if optional facts are wanted and no step is running,
+        start the supervised child (`python -m pisobot.facts`). It takes no run lock and cannot block the next cycle."""
+        if not facts.enabled() or self.reap_facts() == "running" or not facts.pending():
+            return
+        try:
+            proc = subprocess.Popen([sys.executable, "-m", "pisobot.facts"], stdin=subprocess.DEVNULL,
+                                    cwd=str(Path(__file__).resolve().parents[1]))
+            self._facts_proc, self._facts_started = proc, time.monotonic()
+            timer = threading.Timer(facts.STEP_SECONDS + facts.KILL_GRACE_SECONDS, self._kill_facts, args=(proc,))
+            timer.daemon = True          # its own timer: kills the child whatever the watcher is doing (a long cycle, a sweep)
+            timer.start()
+        except OSError as ex:
+            log.warning("facts step could not start (%s)", type(ex).__name__)
+
+    @staticmethod
+    def _kill_facts(proc):
+        if proc.poll() is None:
+            log.warning("facts step exceeded its budget; killed by its timer")
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+    def reap_facts(self):
+        """Collect a finished facts step, or kill one that outlived its budget (a hung read). Returns "running" or None."""
+        proc = self._facts_proc
+        if proc is None:
+            return None
+        if proc.poll() is not None:
+            self._facts_proc = None
+            return None
+        if time.monotonic() - self._facts_started > facts.STEP_SECONDS + 15:
+            log.warning("facts step exceeded its budget; killed (its rows wait for the next step)")
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.wait(timeout=5)
+            self._facts_proc = None
+            return None
+        return "running"
 
     def _person_cycle(self, kind, prefetched, stop_event, dry_run, alert_budget=None):
         person = users.current()
@@ -337,6 +389,7 @@ class Watcher:
         next_cycle = time.monotonic()
         try:
             while not stop_event.is_set():
+                self.reap_facts()
                 remaining = max(0, next_cycle - time.monotonic())
                 try:
                     kind, chat_id = self.pending.get(timeout=min(remaining, 1))
@@ -370,8 +423,12 @@ class Watcher:
                     with self.guard:
                         self.running = False
                 next_cycle = time.monotonic() + interval_minutes() * 60 * random.uniform(0.75, 1.25)
+                self.start_facts_step()
         finally:
             stop_event.set()
+            if self._facts_proc is not None:
+                with contextlib.suppress(Exception):
+                    self._facts_proc.kill()
             listener.join(timeout=40)
             self._set_metrics_listener_up(listener.is_alive())
         if poll_errors:

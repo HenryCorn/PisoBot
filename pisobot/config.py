@@ -133,3 +133,5 @@ EXCLUDE_KEYWORDS = [
     "short term let",
     "sheltered", "care staff", "extra care", "warden", "over 60", "aged 60", "aged 55",
 ]
+# Optional facts about an alerted home (facts.py) are delivered AFTER the alert by a supervised post-cycle step; there is no
+# optional work in the alert path. FACTS_STEP_SECONDS (env) bounds one step.

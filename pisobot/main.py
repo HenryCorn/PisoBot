@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import (archive, cache, collage, config, costs, d1, enrich, extract, intelligence, mapgen, models, net,
+from . import (archive, cache, collage, config, costs, d1, enrich, extract, facts, intelligence, mapgen, models, net,
                flatmetrics, places, prefs, ranking, renter, rental_text, signals, taste, telegram, timing, tracker, users, waf)
 from .sources import (dexters, foxtons, gumtree, lq, nhg, onthemarket, openrent, otm_rent, rightmove,
                       sharetobuy, spareroom, zoopla)
@@ -796,6 +796,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
         # Opportunity labels for the cards about to go out: local reads only (read-only SQLite, short busy timeout), a hard
         # time budget, never raises; a no-op unless SIGNALS=1.
         signals.annotate([l for l, _ in to_send][:max(0, alert_budget.get("attempts", config.MAX_ALERTS_PER_RUN))])
+    accepted_cards = []    # only a list append happens before the receipt
     for l, reason in to_send:
         attempts_left = alert_budget.get("attempts", alert_budget.get("remaining", config.MAX_ALERTS_PER_RUN))
         if attempts_left <= 0:
@@ -816,7 +817,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
         alert_budget["attempts"] = attempts_left - 1
         try:
             if reason == "new":
-                telegram.send_listing(l, reason)
+                sent_card = telegram.send_listing(l, reason)
                 send_state = "sent"
             else:
                 send_state = _send_change(l, reason)
@@ -846,6 +847,8 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                     signals.defer(signals.capture(l, person_id, "alert"))
                 except Exception as ex:
                     print(f"signal capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
+            if reason == "new" and facts.enabled():           # an environment check and a list append; no I/O before the receipt
+                accepted_cards.append((l, sent_card))
         seen[l.key] = _record(l, today, alerted=True, prev=seen.get(l.key))
         if local_rentals:
             token = archive.intent_token(person_id, l.key)
@@ -893,6 +896,11 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             timing.defer(timing_rows)  # memory only; watcher writes after releasing the run lock
         except Exception as ex:
             print(f"alert timing queue skipped ({net.sanitize_error(ex)})", file=sys.stderr)
+    if accepted_cards:
+        try:
+            facts.defer(accepted_cards, person_id)
+        except Exception as ex:
+            print(f"optional facts not queued: {net.sanitize_error(ex)}", file=sys.stderr)
     result = {"matches": len(matches), "failures": failures, "enrich_failures": enrich_failures,
               "complete": not failures and (local_rentals or not enrich_failures), "fresh": fresh,
               "baseline_fresh": baseline_fresh, "degraded": enrich_failures + deferred_failures,
