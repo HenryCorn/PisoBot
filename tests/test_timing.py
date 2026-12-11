@@ -408,14 +408,11 @@ class RetentionTests(TimingBase):
         purge.assert_called()
 
 
-# ---------------------------------------------------------------- what differs from current main, and what does not
+# ---------------------------------------------------------------- equivalence against current main
 
 def baseline_module(name, relative):
     source = subprocess.check_output(["git", "-C", str(ROOT), "show", f"origin/main:{relative}"],
                                      text=True, stderr=subprocess.DEVNULL)
-    if "timing" in source:
-        # G1 is already on main: there is no pre-G1 baseline left to compare against.
-        raise LookupError("baseline already includes alert timing")
     module = types.ModuleType(f"pisobot._baseline_{name}")
     module.__file__ = str(ROOT / relative)
     module.__package__ = "pisobot"
