@@ -1,7 +1,6 @@
 """Single-process rental scheduler and Telegram long-polling service."""
 import argparse
 import contextlib
-import contextlib
 import datetime as dt
 import json
 import logging
@@ -104,7 +103,6 @@ class Watcher:
 
     def _cycle(self, kind, stop_event, dry_run, chat_id, source_stats, user_stats):
         """Share identical portal searches, then apply each person's criteria and delivery."""
-        facts.purge_expired()        # retention for the optional features' stored data: whether or not this cycle succeeds
         people = users.everyone()
         report_chat = str(chat_id) if chat_id is not None else people[0].chat_id
         totals, errors, stage_failures = {"matches": 0, "complete": True, "people": {}, "degraded": 0}, [], []

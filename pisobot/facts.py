@@ -1,4 +1,4 @@
-"""Optional facts about an alerted home (G2 certificate area/band/value, G6 floorplan area), delivered AFTER the alert.
+"""Optional EPC facts about an alerted home, delivered AFTER the alert.
 
 The alert goes out exactly as the release sends it. Nothing here exists in the path before Telegram accepts a card or before its
 receipt and acknowledgement are written. `_run` keeps the accepted message id in a local variable and, after its own receipts,
@@ -55,22 +55,14 @@ CREATE TABLE IF NOT EXISTS facts_replies (
     PRIMARY KEY (chat_id, key, message_id));
 """
 PAYLOAD_FIELDS = ("source", "id", "url", "address", "bedrooms", "scheme", "tenure", "rent", "studio", "floor_area_m2",
-                  "floorplan", "full_postcode", "description", "lat", "lng")
+                  "full_postcode", "description", "lat", "lng")
 _buffer, _buffer_lock = [], threading.Lock()
 BUFFER_LIMIT = 500
 
 
-def floorplan_enabled():
-    try:
-        from . import floorplan
-    except ImportError:
-        return False
-    return floorplan.enabled()
-
-
 def enabled():
-    """Any optional fact source on (environment checks only, no I/O)."""
-    return epc.enabled() or floorplan_enabled()
+    """EPC facts enabled (environment checks only, no I/O)."""
+    return epc.enabled()
 
 
 def _now():
@@ -96,7 +88,7 @@ def capture(listing, result, chat_id, now=None):
         return None
     if type(message_id) is not int or listing.tenure != "rent":
         return None
-    if not (listing.floorplan or listing.floor_area_m2 or getattr(listing, "full_postcode", None) or listing.postcode_full):
+    if not (listing.floor_area_m2 or getattr(listing, "full_postcode", None) or listing.postcode_full):
         return None
     payload = {name: getattr(listing, name, None) for name in PAYLOAD_FIELDS}
     payload["description"] = (payload["description"] or "")[:400]
@@ -192,26 +184,12 @@ def _listing(payload):
     return Listing(**{k: v for k, v in json.loads(payload).items() if k in names})
 
 
-def compute(listing, deadline, floorplan_reader=None, epc_client=None, store=None, now=None, memo=None):
-    """Establish the facts for one recipient's card snapshot, in place, within `deadline` (a time.monotonic() value): a floorplan
-    area (only when the portal stated none), the certificate, then rent per m2 against recently seen PORTAL-stated adverts. The
-    advert's own portal-stated area is remembered first as a comparable. `memo` shares the one expensive lookup (the floorplan
-    reading) between recipients of the same advert inside ONE step, keyed by the image url; the text is always built per snapshot."""
+def compute(listing, deadline, epc_client=None, store=None, now=None):
+    """Establish EPC facts for one recipient's card snapshot, in place, within a deadline."""
     token = budget.DEADLINE.set(deadline)
     try:
         if listing.floor_area_m2:
             epc.note_portal_area(listing, store, now)
-        if floorplan_enabled() or floorplan_reader is not None:
-            from . import floorplan
-            reader = floorplan_reader
-            if memo is not None and listing.floorplan and not listing.floor_area_m2 and listing.floorplan in memo:
-                listing.floorplan_read = dict(memo[listing.floorplan])
-                if listing.floorplan_read.get("status") == "read" and listing.floorplan_read.get("area_sqm"):
-                    listing.floor_area_m2, listing.area_source = listing.floorplan_read["area_sqm"], "floorplan"
-            else:
-                floorplan.annotate(listing, reader)
-                if memo is not None and listing.floorplan and listing.floorplan_read:
-                    memo[listing.floorplan] = dict(listing.floorplan_read)
         if epc.enabled() or epc_client is not None:
             epc.annotate(listing, epc_client)
         if listing.floor_area_m2:
@@ -241,11 +219,6 @@ def _housekeeping(now):
                    (_stamp(now - EXPIRY), MAX_ATTEMPTS))
         db.execute("DELETE FROM facts_replies WHERE sent_at < ?", (_stamp(now - REPLY_MEMORY),))
     epc.purge_expired(now)
-    try:
-        from . import floorplan
-        floorplan.purge_expired(now)
-    except ImportError:
-        pass
 
 
 def _candidate(now, skipped):
@@ -287,8 +260,7 @@ def _record_sent(row, now):
         db.execute("UPDATE facts_wanted SET state = 'done', lease_until = NULL WHERE id = ?", (row["id"],))
 
 
-def run_step(now=None, seconds=None, send=None, clock=time.monotonic, floorplan_reader=None, epc_client=None, store=None,
-             active=None, hidden=None):
+def run_step(now=None, seconds=None, send=None, clock=time.monotonic, epc_client=None, store=None, active=None, hidden=None):
     """One best-effort pass over the queue within `seconds`; never raises. Returns {'rows', 'sent', 'dropped', 'waiting'}."""
     import concurrent.futures as futures
     from . import telegram
@@ -303,7 +275,7 @@ def run_step(now=None, seconds=None, send=None, clock=time.monotonic, floorplan_
     except Exception as ex:
         log.warning("facts: queue unavailable (%s); nothing done", type(ex).__name__)
         return stats
-    skipped, memo = [], {}
+    skipped = []
     while clock() < deadline:
         try:
             row = _candidate(now, skipped)
@@ -333,7 +305,7 @@ def run_step(now=None, seconds=None, send=None, clock=time.monotonic, floorplan_
         stats["rows"] += 1
         limit = min(deadline, clock() + ROW_SECONDS)
         pool = futures.ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(compute, listing, limit, floorplan_reader, epc_client, store, now, memo)
+        future = pool.submit(compute, listing, limit, epc_client, store, now)
         try:
             future.result(timeout=max(0.1, limit - clock()))
         except Exception as ex:                                # slow or failing: back to 'wanted' (the attempt stays counted)
@@ -400,10 +372,8 @@ def main():
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES))
         resource.setrlimit(resource.RLIMIT_CPU, (STEP_SECONDS + 20, STEP_SECONDS + 20))
     except Exception as ex:                                    # no memory isolation: do not run the step at all
-        if os.environ.get("FACTS_ALLOW_NO_LIMIT") != "1":      # (development machines only, where RLIMIT_AS is not supported)
-            log.error("facts step refused: could not set its resource limits (%s)", type(ex).__name__)
-            return 3
-        log.warning("facts step running WITHOUT resource limits (FACTS_ALLOW_NO_LIMIT=1)")
+        log.error("facts step refused: could not set its resource limits (%s)", type(ex).__name__)
+        return 3
     signal.alarm(int(STEP_SECONDS + KILL_GRACE_SECONDS - 3))   # the child's own watchdog: default SIGALRM ends the process
     stats = run_step()
     log.info("facts step: %s", stats)

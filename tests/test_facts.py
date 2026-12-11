@@ -50,6 +50,7 @@ class CaptureTests(unittest.TestCase):
         payload = json.loads(row["payload"])
         self.assertEqual(payload["full_postcode"], "N7 6DJ")
         self.assertNotIn("images", payload)
+        self.assertNotIn("floorplan", payload)
 
     def test_nothing_to_reply_to_or_nothing_to_say_is_not_queued(self):
         l = flat_with_postcode()
@@ -88,7 +89,7 @@ class QueueTests(Base):
         self.assertTrue(factsdb.exists())
         with sqlite3.connect(localdb.state_dir() / "pisobot.db") as db:
             names = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
-        self.assertFalse({n for n in names if n.startswith(("facts_", "epc_", "floorplan_"))})
+        self.assertFalse({n for n in names if n.startswith(("facts_", "epc_"))})
         with factsdb.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM facts_wanted").fetchone()[0], 1)
 
@@ -160,10 +161,8 @@ class AlertPathBase(Base):
 class AlertPathTests(AlertPathBase):
     def test_no_optional_work_exists_in_the_alert_path(self):
         self.listings = [home(1, 1200), flat_with_postcode(2), flat_with_postcode(3)]
-        for l in self.listings[1:]:
-            l.floorplan = "https://image.invalid/plan.png"
         boom = AssertionError("optional work ran in the alert path")
-        with patch.dict(os.environ, {**ENV_ON, "FLOORPLAN_AREA": "1", "ANTHROPIC_API_KEY": "x"}), \
+        with patch.dict(os.environ, ENV_ON), \
                 patch.object(epc, "annotate", side_effect=boom), patch.object(epc, "default", side_effect=boom), \
                 patch.object(epc, "value_for", side_effect=boom), patch.object(epc, "note_portal_area", side_effect=boom):
             watch.Watcher(["rm"]).cycle()
@@ -240,16 +239,6 @@ class AlertPathTests(AlertPathBase):
             main._run(["rm"], False, False, rentals=True, watch=True, prefetched=(list(self.listings), []),
                       sweep=True, deadline=0.15, clock=lambda: clock["t"], alert_budget=main.new_alert_budget())
         self.assertEqual([k for c, k, r in self.sent], ["rm:2"])
-
-    def test_the_header_makes_no_extra_download_for_optional_facts(self):
-        from pisobot import collage
-        calls = []
-        with patch.dict(os.environ, {**ENV_ON, "FLOORPLAN_AREA": "1", "ANTHROPIC_API_KEY": "x"}), \
-                patch.object(collage.net, "get", side_effect=lambda url, **kw: (calls.append(url), types.SimpleNamespace(content=b"x"))[1]):
-            collage._thumb("https://image.invalid/plan.png", floorplan=True)
-            collage._thumb("https://image.invalid/plan.png", floorplan=True)
-        self.assertEqual(len(calls), 2)
-
 
 class OffAndDryRunTests(AlertPathBase):
     def tree(self):
@@ -616,6 +605,14 @@ class SupervisorTests(Base):
         self.assertEqual(events, ["cycle", "facts"])
 
     def test_the_real_child_runs_the_queue_without_network(self):
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             f"import resource; resource.setrlimit(resource.RLIMIT_AS, ({facts.MEMORY_LIMIT_BYTES}, "
+             f"{facts.MEMORY_LIMIT_BYTES}))"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if probe.returncode:
+            self.skipTest("this host cannot enforce the child address-space limit")
         l = home(8)
         l.address = "Road, London N7"
         l.floor_area_m2 = 44.0                                      # nothing to look up: the row is dropped silently
@@ -623,7 +620,7 @@ class SupervisorTests(Base):
         facts._buffer.append(facts.capture(l, sent_card(), OWNER))
         facts.flush()
         env = {**os.environ, "STORAGE": "local", "PISOBOT_STATE_DIR": os.environ["PISOBOT_STATE_DIR"], "EPC_API_TOKEN": "x",
-               "TELEGRAM_CHAT_ID": OWNER, "PYTHONPATH": str(ROOT), "FACTS_ALLOW_NO_LIMIT": "1"}
+               "TELEGRAM_CHAT_ID": OWNER, "PYTHONPATH": str(ROOT)}
         done = subprocess.run([sys.executable, "-m", "pisobot.facts"], cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr[-500:])
         self.assertEqual(facts.pending(), 0)
@@ -724,7 +721,7 @@ class OffEquivalenceTests(Base):
         release_watch.pipeline = release_main
         users.register(FRIEND, "Bea", "TheBeatifulest")
         with patch.dict(os.environ, {}, clear=False):
-            for name in ("EPC_API_TOKEN", "EPC_TOKEN", "FLOORPLAN_AREA", "ANTHROPIC_API_KEY"):
+            for name in ("EPC_API_TOKEN", "EPC_TOKEN"):
                 os.environ.pop(name, None)
             self.assertFalse(facts.enabled())
             theirs = self.scenario(release_watch.Watcher, release_main)
@@ -732,7 +729,7 @@ class OffEquivalenceTests(Base):
         self.assertEqual(theirs[0], ours[0])                        # the same alerts, in the same order, with the same card fields
         self.assertEqual(theirs[1], ours[1])                        # the same seen state
         self.assertEqual(theirs[2], ours[2])                        # every table, every row: the same database
-        self.assertFalse({t for t in ours[2] if t.startswith(("facts_", "epc_", "floorplan_"))})
+        self.assertFalse({t for t in ours[2] if t.startswith(("facts_", "epc_"))})
         self.assertGreater(len(ours[0]), 2)                         # the scenario really delivered alerts
 
 

@@ -1,14 +1,13 @@
-"""A wall-clock budget for optional work that sits in the alert path (EPC and floorplan enrichment).
+"""A wall-clock budget for optional post-alert EPC work.
 
-enrichment.py sets DEADLINE (a time.monotonic() value) around each advert's optional lookups; every request
-those lookups make bounds its own timeout by time_left() and refuses to start when the budget is spent. The
-thread that runs them is also abandoned by the caller when the deadline passes, so a slow host can only ever
-delay a card by the budget, never hold it up.
+facts.py sets DEADLINE (a time.monotonic() value) around each advert's optional lookup; every request
+bounds its own timeout by time_left() and refuses to start when the budget is spent. The thread that runs it
+is also abandoned by the caller when the deadline passes, so a slow host cannot hold up the watcher.
 """
 import contextvars
 import time
 
-DEADLINE = contextvars.ContextVar("pisobot_enrichment_deadline", default=None)
+DEADLINE = contextvars.ContextVar("pisobot_facts_deadline", default=None)
 
 
 def time_left(clock=time.monotonic):

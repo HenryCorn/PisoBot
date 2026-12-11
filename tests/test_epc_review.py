@@ -1,4 +1,4 @@
-"""Independent-review findings for G2/G6 (ported reproductions) and their fixes. Offline: fakes only."""
+"""Independent-review findings for G2 and their fixes. Offline: fakes only."""
 import contextlib
 import datetime as dt
 import os
@@ -193,7 +193,7 @@ class ValueProvenanceTests(unittest.TestCase):
         store = self.store()
         stated = peer(1, 40)
         derived = peer(2, 50)
-        derived.area_source = "floorplan"
+        derived.area_source, derived.epc = "epc", {"match": "exact"}
         from_epc = peer(3, 60)
         from_epc.area_source, from_epc.epc = "epc", {"match": "exact"}
         for l in (stated, derived, from_epc):
@@ -205,7 +205,7 @@ class ValueProvenanceTests(unittest.TestCase):
         for l in [peer(i, 40) for i in range(1, 10)]:
             epc.note_portal_area(l, store, NOW)
         mine = peer(0, 60)
-        mine.area_source = "floorplan"
+        mine.area_source, mine.epc = "epc", {"match": "exact"}
         epc.value_for(mine, store, NOW)
         self.assertEqual((mine.value["percentile"], mine.value["n"], mine.value["peers"]), (100, 9, "portal-stated areas"))
         epc.value_for(mine, store, NOW + dt.timedelta(days=epc.AREA_FACT_DAYS + 1))          # comparables went stale

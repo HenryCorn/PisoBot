@@ -542,8 +542,8 @@ def annotate(listing, epc=None):
 # ---------------------------------------------------------------- value against recent portal-stated adverts
 
 def area_used(listing):
-    """An area we would stand behind: from the advert, an exact certificate or a floorplan, never a range."""
-    return listing.floor_area_m2 if getattr(listing, "area_source", None) in ("advert", "epc", "floorplan") or \
+    """An area we would stand behind: from the advert or an exact certificate, never a range."""
+    return listing.floor_area_m2 if getattr(listing, "area_source", None) in ("advert", "epc") or \
         (listing.floor_area_m2 and not listing.epc) else None
 
 
@@ -551,8 +551,8 @@ def value_against(listing, scan):
     """{'per_m2', 'percentile', 'n', 'district', 'beds', 'peers'} - the share of comparable adverts (same bedroom
     count, same postcode district) that this one is roomier than, by area per pound. None when the rent or area is
     missing or fewer than MIN_COMPARABLES others have an area. 'Roomier' = more m2 per £ rent. `scan` holds the
-    comparables; the pipeline passes recently seen adverts whose area the PORTAL stated, so no derived area
-    (certificate, floorplan) is ever used as a comparable."""
+    comparables; the pipeline passes recently seen adverts whose area the PORTAL stated, so no derived certificate area is
+    ever used as a comparable."""
     area = area_used(listing)
     if not listing.rent or not area:
         return None
