@@ -408,11 +408,14 @@ class RetentionTests(TimingBase):
         purge.assert_called()
 
 
-# ---------------------------------------------------------------- equivalence against current main
+# ---------------------------------------------------------------- what differs from current main, and what does not
 
 def baseline_module(name, relative):
     source = subprocess.check_output(["git", "-C", str(ROOT), "show", f"origin/main:{relative}"],
                                      text=True, stderr=subprocess.DEVNULL)
+    if "timing" in source:
+        # G1 is already on main: there is no pre-G1 baseline left to compare against.
+        raise LookupError("baseline already includes alert timing")
     module = types.ModuleType(f"pisobot._baseline_{name}")
     module.__file__ = str(ROOT / relative)
     module.__package__ = "pisobot"
@@ -455,7 +458,7 @@ class EquivalenceTests(TimingBase):
             seen = re.sub(r"\d{4}-\d\d-\d\dT?[\d:.+\-Z]*|[0-9a-f]{16,}", "~", (Path(state) / "seen.json").read_text())
             return sent, seen, dump(Path(state) / "pisobot.db")
 
-    def test_the_database_matches_current_main_with_timing_enabled(self):
+    def test_the_only_database_difference_from_current_main_is_the_timing_table(self):
         try:
             baseline_main = baseline_module("main", "pisobot/main.py")
             baseline_watch = baseline_module("watch", "pisobot/watch.py")
@@ -466,8 +469,9 @@ class EquivalenceTests(TimingBase):
         ours = self.scenario(watch.Watcher, main)
         self.assertEqual(theirs[0], ours[0])                                   # same alerts, same people, same card text
         self.assertEqual(theirs[1], ours[1])                                   # same seen state
-        self.assertEqual(theirs[2], ours[2])                                   # same tables and rows
-        self.assertIn("alert_timing", ours[2])
+        extra = set(ours[2]) - set(theirs[2])
+        self.assertEqual(extra, {"alert_timing"})                              # the ONE new table
+        self.assertEqual({t: v for t, v in ours[2].items() if t != "alert_timing"}, theirs[2])      # every other table identical
         self.assertEqual(len(ours[2]["alert_timing"]), len([s for s in ours[0]]))                   # one row per accepted alert
         self.assertGreater(len(ours[0]), 2)
 

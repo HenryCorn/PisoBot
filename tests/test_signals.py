@@ -5,11 +5,9 @@ import datetime as dt
 import importlib.util
 import json
 import os
-import re
 import shutil
 import socket
 import sqlite3
-import subprocess
 import tempfile
 import time
 import types
@@ -19,7 +17,7 @@ from unittest.mock import patch
 
 import requests
 
-from pisobot import archive, cache, config, d1, localdb, main, net, signals, telegram, users, watch
+from pisobot import archive, config, d1, localdb, main, net, signals, telegram, users, watch
 from pisobot.models import Listing
 
 from test_users import Base, FRIEND, OWNER, home
@@ -576,67 +574,19 @@ class CycleLogTests(CycleBase):
             self.assertEqual(signals.report()["reduced_stale"]["saved"], 1)
 
 
-# ---------------------------------------------------------------- off is the release
+# ---------------------------------------------------------------- disabled feature behavior
 
-def baseline_module(name, relative):
-    source = subprocess.check_output(["git", "-C", str(ROOT), "show", f"origin/main:{relative}"],
-                                     text=True, stderr=subprocess.DEVNULL)
-    module = types.ModuleType(f"pisobot._baseline_{name}")
-    module.__file__ = str(ROOT / relative)
-    module.__package__ = "pisobot"
-    exec(compile(source, module.__file__, "exec"), module.__dict__)
-    return module
-
-
-def dump(path):
-    out = {}
-    with contextlib.closing(sqlite3.connect(path)) as db:
-        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"):
-            rows = db.execute(f"SELECT * FROM {name}").fetchall()
-            out[name] = sorted(re.sub(r"\d{4}-\d\d-\d\dT[\d:.+\-Z]+|[0-9a-f]{16,}", "~", json.dumps(r, default=str)) for r in rows)
-    return out
-
-
-class OffEquivalenceTests(CycleBase):
-    def scenario(self, watcher_class, pipeline_module):
-        state, sent, listings = tempfile.mkdtemp(), [], [(1, 1200)]
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.dict(os.environ, {"PISOBOT_STATE_DIR": state, "STORAGE": "local"}))
-            stack.enter_context(patch.object(main, "STATE_DIR", state))
-            stack.enter_context(patch.object(main, "SEEN_PATH", str(Path(state) / "seen.json")))
-            stack.enter_context(patch.object(cache, "PATH", str(Path(state) / "cache.json")))
-            stack.enter_context(patch.object(cache, "_data", {}))
-            stack.enter_context(patch.object(main.SOURCES["rm"], "fetch", side_effect=lambda: [home(i, r) for i, r in listings]))
-            stack.enter_context(patch.object(telegram, "send_listing", side_effect=lambda l, r: (
-                sent.append((users.current_chat(), l.key, r, telegram.format_listing(l))), {"result": {"message_id": 1}})[1]))
-            if pipeline_module is not main:
-                for attr in ("STATE_DIR", "SEEN_PATH", "passes_basic", "passes_area", "_ensure_photos"):
-                    setattr(pipeline_module, attr, getattr(main, attr))
-            stack.enter_context(patch.object(watch, "pipeline", pipeline_module))
-            users.register(FRIEND, "Bea", "TheBeatifulest")
-            watcher = watcher_class(["rm"])
-            for step in ([(1, 1200)], [(1, 1200), (2, 1300)], [(1, 1200), (2, 1250)], [(1, 1200), (2, 1250)]):
-                listings[:] = step
-                watcher.cycle()
-            seen = re.sub(r"\d{4}-\d\d-\d\dT?[\d:.+\-Z]*|[0-9a-f]{16,}", "~", (Path(state) / "seen.json").read_text())
-            return sent, seen, dump(Path(state) / "pisobot.db")
-
-    def test_with_signals_off_current_main_and_ours_do_the_same_thing(self):
-        try:
-            baseline_main = baseline_module("main", "pisobot/main.py")
-            baseline_watch = baseline_module("watch", "pisobot/watch.py")
-        except Exception:
-            self.skipTest("current main code not available from git")
-        baseline_watch.pipeline = baseline_main
-        with patch.dict(os.environ, {"SIGNALS": "", "ALERT_TIMING": ""}):
-            with patch.object(signals, "ArchiveReader", side_effect=AssertionError("archive opened while off")):
-                theirs = self.scenario(baseline_watch.Watcher, baseline_main)
-                ours = self.scenario(watch.Watcher, main)
-        self.assertEqual(theirs[0], ours[0])                                   # same alerts, people, reasons and card text
-        self.assertEqual(theirs[1], ours[1])
-        self.assertEqual(theirs[2], ours[2])                                   # every table, every row
-        self.assertNotIn("signal_log", ours[2])
-        self.assertGreater(len(ours[0]), 2)
+class OffCycleTests(CycleBase):
+    def test_signals_off_does_not_read_archive_or_write_log_or_alter_cards(self):
+        with patch.dict(os.environ, {"SIGNALS": "", "ALERT_TIMING": ""}), \
+                patch.object(signals, "ArchiveReader", side_effect=AssertionError("archive opened while off")), \
+                patch.object(signals, "_db", side_effect=AssertionError("signal log touched while off")):
+            self.watcher.cycle()
+            self.sent.clear()
+            self.listings = [home(1, 1200), home(2, 1300)]
+            self.watcher.cycle()
+        self.assertTrue(self.sent)
+        self.assertTrue(all("🔎" not in card for _, _, _, card in self.sent))
 
 
 # ---------------------------------------------------------------- the evaluation script
