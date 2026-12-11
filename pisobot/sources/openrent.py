@@ -4,7 +4,9 @@ Schema verified against /properties-to-rent/london and /properties-to-rent/oxfor
 the HTML embeds parallel numeric arrays for ALL results, not just its 20 cards.
 Price/bed filters are client-side. We apply them locally, sort dateFirstListedMs
 newest first, then GET /search/propertiesbyid?ids=... in the site's 20-ID batches.
-The anonymous site's first-24-hour exclusive-access window is respected.
+The anonymous site's first-24-hour Early-Bird listings are included by default
+(set OPENRENT_RESPECT_LOCK=1 to restore the 24-hour delay), with first_listed_at
+populated from dateFirstListedMs so fresh flats trigger immediate top-tier alerts.
 RENT_MAX_PAGES bounds metadata batches, not the initial index request; truncation
 is reported, never represented as a complete inventory. Details are read only
 by refine(), after the caller's cheap filters, and cached for a day unless the
@@ -15,6 +17,7 @@ malformed or persistently inconsistent responses still fail.
 import datetime as dt
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -82,6 +85,7 @@ def _index(html):
     if not windows:
         raise ValueError("OpenRent search missing exclusive-access window")
     locked_hours = max(map(int, windows))
+    respect_lock = os.environ.get("OPENRENT_RESPECT_LOCK") == "1"
     out, seen = [], set()
     now_ms = time.time() * 1000
     for i, identifier in enumerate(arrays["PROPERTYIDS"]):
@@ -93,14 +97,17 @@ def _index(html):
             raise ValueError("OpenRent invalid coordinates")
         if any(row[key] not in (0, 1) for key in ("isshared", "isstudio", "nonStudents", "islivelistBool", "bills")):
             raise ValueError("OpenRent invalid property flags")
+        age_ms = now_ms - row["dateFirstListedMs"]
         if (identifier in seen or not row["islivelistBool"] or row["isshared"] or (row["isstudio"] and not studios_wanted())
                 or not row["nonStudents"] or row["propertyTypes"] == 3
                 or row["bedrooms"] < min_bedrooms()
                 or not config.RENT_MIN <= row["prices"] <= config.MAX_RENT
-                or now_ms - row["dateFirstListedMs"] < locked_hours * 3600000
+                or age_ms < -3600000
+                or (respect_lock and age_ms < locked_hours * 3600000)
                 or _km(row["PROPERTYLISTLATITUDES"], row["PROPERTYLISTLONGITUDES"],
                        config.TARGET_LAT, config.TARGET_LNG) > config.RENT_SEARCH_MILES * 1.609344):
             continue
+        row["early_bird"] = bool(locked_hours and age_ms < locked_hours * 3600000)
         seen.add(identifier)
         out.append(row)
     return sorted(out, key=lambda row: row["dateFirstListedMs"], reverse=True)
@@ -114,6 +121,16 @@ def _photo(url):
     if parts.scheme not in ("http", "https") or parts.hostname != "imagescdn.openrent.co.uk":
         return None
     return "https://" + parts.netloc + parts.path
+
+
+def _listed_times(ms):
+    if type(ms) not in (int, float) or not math.isfinite(ms) or ms <= 0:
+        return None, None
+    try:
+        when = dt.datetime.fromtimestamp(ms / 1000, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None, None
+    return when.astimezone(ZoneInfo("Europe/London")).date().isoformat(), when.isoformat(timespec="seconds")
 
 
 def _listing(card, row):
@@ -141,12 +158,19 @@ def _listing(card, row):
     images = list(dict.fromkeys(url for value in photos if (url := _photo(value))))
     if row["bills"]:
         description += " Bills included."
+    first_listed, first_listed_at = _listed_times(row.get("dateFirstListedMs"))
+    early_bird = bool(row.get("early_bird"))
+    if early_bird:
+        description += " Early-Bird (<24h on OpenRent)."
     listing = Listing(
         source="orent", id=str(card["id"]), url=f"{BASE}/{card['id']}",
         address=title.split(",", 1)[-1].strip(), bedrooms=bedrooms, studio=studio,
         scheme=PRIVATE_RENT, tenure="rent", rent=float(rent),
         lat=row["PROPERTYLISTLATITUDES"], lng=row["PROPERTYLISTLONGITUDES"],
         image=images[0] if images else None, images=images, description=description,
+        first_listed=first_listed, first_listed_at=first_listed_at,
+        update_reason="added" if early_bird else None,
+        update_date=first_listed if early_bird else None,
     )
     return private_rent_costs(listing)
 
@@ -270,21 +294,31 @@ def _available(value):
     raise ValueError("OpenRent unrecognised availability date")
 
 
-def _details(html, identifier):
+def _details(html, identifier, early_bird=False, fallback_rent=None):
     nodes = list(_Document(html).root.nodes())
     canonical = next((node.attrs.get("href", "") for node in nodes
                       if node.tag == "link" and node.attrs.get("rel") == "canonical"), "")
     if urlsplit(canonical).hostname != "www.openrent.co.uk" or urlsplit(canonical).path.rstrip("/").split("/")[-1] != identifier:
         raise ValueError("OpenRent detail has no matching property ID")
-    description = next((text(node.plain()) for node in nodes if node.attrs.get("id") == "descriptionText"), "")
-    if not description:
-        raise ValueError("OpenRent detail has no description (unavailable, locked or layout changed)")
     cells = {}
     for node in nodes:
         if node.tag == "tr":
             row = [child for child in node.children if isinstance(child, _Node) and child.tag == "td"]
             if len(row) == 2:
                 cells[text(row[0].plain())] = row[1]
+    images = list(dict.fromkeys(url for node in nodes
+                               if node.tag == "a" and "lightbox_item" in node.attrs.get("class", "").split()
+                               and (url := _photo(node.attrs.get("href")))))
+    description = next((text(node.plain()) for node in nodes if node.attrs.get("id") == "descriptionText"), "")
+    if not description:
+        if early_bird and re.search(r"\bearly[\s-]*bird\b|\bfirst\s+\d+\s+hours\b|\bexclusive\s+access\b", html, re.I):
+            rent = (money(cells["Rent PCM"].plain()) if "Rent PCM" in cells else None) or fallback_rent
+            if rent:
+                return {"description": "", "rent": rent,
+                        "deposit": money(cells["Deposit"].plain()) if "Deposit" in cells else None,
+                        "available": _available(text(cells["Available From"].plain())) if "Available From" in cells else None,
+                        "floor_area_m2": None, "images": images, "locked": True}
+        raise ValueError("OpenRent detail has no description (unavailable, locked or layout changed)")
     rent = money(cells["Rent PCM"].plain()) if "Rent PCM" in cells else None
     if not rent:
         raise ValueError("OpenRent detail has no monthly rent")
@@ -295,9 +329,6 @@ def _details(html, identifier):
             description += " Bills not included."
         elif "text-success" in classes:
             description += " Bills included."
-    images = list(dict.fromkeys(url for node in nodes
-                               if node.tag == "a" and "lightbox_item" in node.attrs.get("class", "").split()
-                               and (url := _photo(node.attrs.get("href")))))
     return {"description": description, "rent": rent,
             "deposit": money(cells["Deposit"].plain()) if "Deposit" in cells else None,
             "available": _available(text(cells["Available From"].plain())) if "Available From" in cells else None,
@@ -324,18 +355,21 @@ def refine(listing):
     details = (hit.get("details") if age is not None and age < dt.timedelta(days=1)
                and hit.get("search_rent") == listing.rent and hit.get("search_bills_kind") == _bills_kind(listing)
                else None)
+    early_bird = "Early-Bird (<24h" in (listing.description or "")
     if details is None:
         try:
             with waf.cycle():
-                details = _details(waf.page(listing.url), listing.id)
+                details = _details(waf.page(listing.url), listing.id,
+                                   early_bird=early_bird, fallback_rent=listing.rent)
         except (RequestException, ValueError) as ex:
             print(f"OpenRent detail unavailable for {listing.id}: {type(ex).__name__}", file=sys.stderr)
             response = getattr(ex, "response", None)
             listing.detail_unavailable = response is None or response.status_code not in (404, 410)
             return False
-        cache.put("orent_detail", listing.id, {
-            "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "details": details,
-            "search_rent": listing.rent, "search_bills_kind": _bills_kind(listing)})
+        if not details.get("locked"):
+            cache.put("orent_detail", listing.id, {
+                "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "details": details,
+                "search_rent": listing.rent, "search_bills_kind": _bills_kind(listing)})
     listing.rent = details["rent"]
     if not config.RENT_MIN <= listing.rent <= config.MAX_RENT:
         return False

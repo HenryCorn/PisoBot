@@ -45,7 +45,8 @@ def _record(listing, user, status, first_seen):
     if not re.fullmatch(r"[A-Z]{1,2}\d[A-Z\d]?", district):
         district = ""
     source = str(getattr(listing, "source", "") or "")
-    if source not in {"rm", "otmr", "orent", "stbr", "lqr", "sr", "stb", "lq", "nhg", "otm", "zp"}:
+    if source not in {"rm", "otmr", "orent", "stbr", "lqr", "sr", "fx", "gt", "dx",
+                      "stb", "lq", "nhg", "otm", "zp"}:
         source = "other"
     key = str(getattr(listing, "key", "") or "")
     if not key or len(key) > 128:

@@ -26,7 +26,8 @@ ALIASES = {"move": "movein", "move-in": "movein", "move_in": "movein", "occupati
            "pet": "pets", "smoking": "smoker", "refs": "references", "reference": "references",
            "other": "notes", "note": "notes", "else": "notes"}
 PORTALS = {"rm": "Rightmove", "zp": "Zoopla", "orent": "OpenRent", "sr": "SpareRoom", "otmr": "OnTheMarket",
-           "otm": "OnTheMarket"}
+           "otm": "OnTheMarket", "fx": "Foxtons", "gt": "Gumtree", "dx": "Dexters",
+           "stbr": "Share to Buy", "lqr": "L&Q"}
 TOP_HOURS = 3          # first listed within this many hours: top tier
 TOP_SHARE = 0.2        # ... or a score in the best fifth of the person's recent matches
 TOP_DAYS = 14

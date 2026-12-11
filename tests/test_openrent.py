@@ -90,14 +90,44 @@ class OpenRentTests(unittest.TestCase):
         self.assertEqual(homes[1].bills, config.RENT_BILLS_ESTIMATE + homes[1].council_tax_monthly)
         self.assertTrue(home.image.startswith("https://imagescdn.openrent.co.uk/"))
 
-    def test_filters_before_metadata_requests_and_respects_exclusive_access(self):
+    def test_filters_before_metadata_requests_and_includes_early_bird_unless_respect_lock_set(self):
+        recent_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000) - 2 * 3600 * 1000
         variants = [{"prices": 1700}, {"prices": 900}, {"bedrooms": 0}, {"isshared": 1},
                     {"isstudio": 1}, {"nonStudents": 0}, {"islivelistBool": 0}, {"propertyTypes": 3},
                     {"PROPERTYLISTLATITUDES": 51.8}, {"dateFirstListedMs": 9999999999999}]
-        rows = [index_row()] + [index_row(700002 + i, **values) for i, values in enumerate(variants)]
-        with patch.object(net, "page", side_effect=[index_html(rows), json.dumps([card()])]) as page:
-            self.assertEqual(len(openrent.search()), 1)
+        rows = ([index_row(700001), index_row(700099, dateFirstListedMs=recent_ms)]
+                + [index_row(700002 + i, **values) for i, values in enumerate(variants)])
+        with patch.object(net, "page", side_effect=[
+                index_html(rows), json.dumps([card(700099), card(700001)])]) as page:
+            homes = openrent.search()
+        self.assertEqual([h.id for h in homes], ["700099", "700001"])
+        self.assertEqual(page.call_args.kwargs["params"], [("ids", 700099), ("ids", 700001)])
+        self.assertIn("Early-Bird (<24h", homes[0].description)
+        self.assertEqual(homes[0].update_reason, "added")
+        self.assertIsNotNone(homes[0].first_listed_at)
+        self.assertNotIn("Early-Bird", homes[1].description)
+
+        with patch.dict(os.environ, {"OPENRENT_RESPECT_LOCK": "1"}), \
+                patch.object(net, "page", side_effect=[index_html(rows), json.dumps([card(700001)])]) as page:
+            homes_locked = openrent.search()
+        self.assertEqual([h.id for h in homes_locked], ["700001"])
         self.assertEqual(page.call_args.kwargs["params"], [("ids", 700001)])
+
+    def test_early_bird_locked_detail_falls_back_without_caching_until_unlocked(self):
+        recent_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000) - 3600 * 1000
+        row = index_row(700099, dateFirstListedMs=recent_ms)
+        row["early_bird"] = True
+        home = openrent._listing(card(700099), row)
+        locked_html = """<html><head><link rel="canonical"
+            href="https://www.openrent.co.uk/property-to-rent/london/1-bed-flat/700099"></head>
+            <body><div>Early Bird exclusive access for the first 24 hours.</div>
+            <table><tr><td class="fw-medium">Rent PCM</td><td>&#xA3;1,300.00</td></tr></table></body></html>"""
+        with patch.object(net, "page", return_value=locked_html):
+            self.assertTrue(openrent.refine(home))
+        self.assertIsNone(cache.get("orent_detail", "700099"))
+        with patch.object(net, "page", return_value=detail_html(identifier=700099)):
+            self.assertTrue(openrent.refine(home))
+        self.assertIsNotNone(cache.get("orent_detail", "700099"))
 
     def test_card_exclusions_even_if_index_is_misclassified(self):
         titles = ["Studio Flat, Road, W1", "Room in a Shared Flat, Road, W1",
