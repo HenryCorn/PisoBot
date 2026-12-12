@@ -216,6 +216,20 @@ class PriceDropTests(unittest.TestCase):
         self.assertEqual(intelligence.deal_hunter_signals(sale, {"first": "2026-11-01T10:00", "cost": 1050}),
                          "🏷️ Price cut (-£50/mo)")
 
+    def test_syndicated_cross_portal_price_drop_echo_is_detected_only_for_matching_cut(self):
+        rm = flat(1395, source="rm", id="95967558", address="Hanger Lane Ealing, London, W5", lat=51.5301, lng=-0.2932)
+        seen = {
+            "otmr:20635654": {
+                "alerted": True, "rent": 1395, "dropped_from": 1495, "dropped_at": "2026-12-11",
+                "beds": 1, "lat": 51.5301, "lng": -0.2932, "address": "Hanger Lane Ealing, London, W5",
+            },
+            "rm:95967558": {"alerted": True, "rent": 1495, "beds": 1, "lat": 51.5301, "lng": -0.2932},
+        }
+        self.assertEqual(main._duplicate_drop(rm, seen["rm:95967558"], seen, "2026-12-11"), "otmr:20635654")
+        # Different cut or next day is never suppressed
+        self.assertIsNone(main._duplicate_drop(rm, {"alerted": True, "rent": 1550}, seen, "2026-12-11"))
+        self.assertIsNone(main._duplicate_drop(rm, seen["rm:95967558"], seen, "2026-12-12"))
+
 
 class SavedHomeTests(unittest.TestCase):
     def run_pipeline(self, l, info):

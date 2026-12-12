@@ -8,7 +8,9 @@ ROOM_LET = re.compile(
     r"open[- ]plan|fully[- ]fitted|well[- ]equipped)\s+){0,3}"
     r"(?:kitchen|bathroom|house|flat|accommodation|living\s+room|lounge)\b"
     r"|\ben[\s-]?suite\s+room\b|\bco[\s-]?living\b"
-    r"|\bbedsit\s+(?:in|to\s+(?:rent|let))\b", re.I)
+    r"|\bbedsit\s+(?:in|to\s+(?:rent|let))\b"
+    r"|\b(?:double|single|medium|large|small|master|en[\s-]?suite)\s+(?:size[d]?\s+)?bedro?om\s+(?:to|for)\s+(?:rent|let)\b"
+    r"|\bbedro?om\s+(?:to|for)\s+(?:rent|let)\s+in\s+(?:a\s+)?(?:split[\s-]?level|shared|house|flat)\b", re.I)
 AMBIGUOUS = {"studio", "reserved", "double room", "single room", "retirement", "older person",
              "over 55", "over-55", "over 55s", "over 60", "aged 60", "aged 55"}
 
@@ -27,8 +29,8 @@ def is_room_let(value):
 def _explicit(value, match, keyword):
     before, after = value[:match.start()], value[match.end():]
     if keyword == "studio":
-        return bool(re.match(r"\s+(?:flat|apartment|accommodation)\b", after, re.I)
-                    or re.search(r"(?:^|[.!?\n])\s*(?:(?:a|an|modern|spacious|bright|"
+        return bool(re.match(r"\s+(?:flat|apartment|accommodation|to\s+(?:rent|let))\b|\s*/", after, re.I)
+                    or re.search(r"(?:^|[.!?\n/])\s*(?:(?:a|an|modern|spacious|bright|"
                                  r"self-contained|furnished|unfurnished)\s+){0,3}$", before, re.I))
     if keyword == "reserved":
         return bool(re.search(r"\b(?:property|flat|apartment|home)\s+(?:is\s+)?(?:now\s+)?$", before, re.I)
@@ -88,7 +90,7 @@ def _noncurrent_room_prefix(before):
 def explicit_room_let(value):
     """Current explicit room/share evidence that a whole-flat model answer cannot override."""
     text = value or ""
-    keywords = ("room in", "room only", "room to rent", "double room", "single room",
+    keywords = ("room in", "room only", "room to rent", "room to let", "double room", "single room",
                 "flat share", "flatshare", "house share", "houseshare", "shared house",
                 "shared flat", "sharing with", "shared kitchen", "shared bathroom",
                 "communal bathroom", "multiple occupation")

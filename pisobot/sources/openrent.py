@@ -207,7 +207,7 @@ def _cards(identifiers):
     return cards
 
 
-def _search_snapshot():
+def _search_snapshot(allow_stale_omissions=False):
     if config.RENT_MAX_PAGES < 1:
         raise ValueError("RENT_MAX_PAGES must be positive")
     params = {"term": "Oxford Circus", "latn": config.TARGET_LAT, "lngn": config.TARGET_LNG,
@@ -232,13 +232,23 @@ def _search_snapshot():
             print(f"OpenRent card endpoint omitted {missing}; retrying only those IDs once", file=sys.stderr)
             cards += _cards(missing)
             by_id = {str(card.get("id")): card for card in cards}
-        if not (required <= set(by_id) <= wanted) or len(by_id) != len(cards):
+        missing_required = required - set(by_id)
+        stale_omissions = (allow_stale_omissions and len(set(by_id) & required) >= 5
+                           and set(by_id) <= wanted and len(by_id) == len(cards)
+                           and 1 <= len(missing_required) <= 2)
+        if stale_omissions:
+            print(f"OpenRent card endpoint persistently omitted {sorted(missing_required)}; "
+                  "skipping stale/unpublished index ID(s)", file=sys.stderr)
+        elif not (required <= set(by_id) <= wanted) or len(by_id) != len(cards):
             raise _MetadataMismatch(
                 f"OpenRent card IDs inconsistent in batch {start // PAGE_SIZE + 1}: "
-                f"missing={sorted(required - set(by_id))}, unexpected={sorted(set(by_id) - wanted)}, "
+                f"missing={sorted(missing_required)}, unexpected={sorted(set(by_id) - wanted)}, "
                 f"duplicates={len(cards) - len(by_id)}")
         for row in batch:
-            card = by_id.get(str(row["PROPERTYIDS"]))
+            identifier = str(row["PROPERTYIDS"])
+            card = by_id.get(identifier)
+            if card is None and not row.get("early_bird"):
+                continue
             listing = _listing(card, row) if card is not None else _early_bird_listing(row)
             if listing:
                 out.append(listing)
@@ -249,7 +259,7 @@ def search():
     with waf.cycle():
         for attempt in range(2):
             try:
-                return _search_snapshot()
+                return _search_snapshot(allow_stale_omissions=attempt > 0)
             except _MetadataMismatch as error:
                 if attempt:
                     raise

@@ -186,8 +186,10 @@ def local_benchmark_rent(listing, use_archive=True):
                 return local
         except Exception:
             pass
-    borough = (council_tax.borough(listing.address, listing.outcode)
-               or OUTCODE_TO_BOROUGH.get(listing.outcode))
+    outcode = listing.outcode or ""
+    borough = (council_tax.borough(listing.address, outcode)
+               or OUTCODE_TO_BOROUGH.get(outcode)
+               or OUTCODE_TO_BOROUGH.get(re.sub(r"^([A-Z]{1,2}\d)[A-Z]$", r"\1", outcode)))
     beds = max(1, min(listing.bedrooms or 1, 3))
     median = BOROUGH_MEDIAN_RENTS.get(borough, {}).get(beds) if borough else None
     if not median:
@@ -268,7 +270,7 @@ def deal_hunter_signals(listing, seen_record, now=None, use_archive=True):
         try:
             today = now.date() if isinstance(now, dt.datetime) else now
             portal_days = (today - dt.date.fromisoformat(str(listing.first_listed)[:10])).days
-            if portal_days >= 21:
+            if 21 <= portal_days <= 365:
                 return f"⏳ {portal_days}d on market (Negotiation potential)"
         except (ValueError, TypeError):
             pass

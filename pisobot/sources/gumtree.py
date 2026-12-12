@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from .. import cache, config, net, rental_text
+from .. import cache, config, intelligence, net, rental_text
 from ..models import Listing
 from . import (PRIVATE_RENT, apply_rent_details, cached_search, detail_fields, is_room_let,
                min_bedrooms, money, monthly_rent, private_rent_costs, rental_filters,
@@ -26,6 +26,8 @@ BASE = "https://www.gumtree.com"
 SHORT_LET = re.compile(r"\b(?:per\s+night|nightly|short[\s-]+let|holiday[\s-]+let|serviced\s+accommodation)\b", re.I)
 NON_FLAT = re.compile(r"\b(?:room|shared|flatshare|houseshare|parking|garage|commercial|storage)\b", re.I)
 POSTCODE_RE = re.compile(r"^([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})?$")
+MIN_RECENT_10DIGIT_ID = 1_750_000_000  # 2026 ads are 180xxxxxxx+; 134x-169x are recycled multi-year bait ads
+MIN_PLAUSIBLE_BENCHMARK_RATIO = 0.58   # blocks advance-fee scams & weekly-entered-as-monthly bait (e.g. £1k SW1W)
 
 
 def _km(lat, lng):
@@ -98,11 +100,29 @@ def _attrs_map(items):
     return out
 
 
+def _title_label(title, postcode):
+    label = re.sub(r"[★☆•|]+", " ", title or "")
+    label = " ".join(label.split()).strip(" -–—,:;.")
+    label = re.sub(r"\s*\((?:ref|id)\b[^)]*\)\s*$", "", label, flags=re.I).strip(" -–—,:;.")
+    if postcode:
+        outcode = postcode.split()[0]
+        label = re.sub(rf",?\s*\b{re.escape(postcode)}\b\s*$", "", label, flags=re.I)
+        label = re.sub(rf",?\s*\b{re.escape(outcode)}\b\s*$", "", label, flags=re.I)
+    return label[:55].rstrip(" -–—,:;.")
+
+
+def _plausible_rent(listing):
+    benchmark = intelligence.local_benchmark_rent(listing, use_archive=False)
+    return not benchmark or listing.rent >= benchmark * MIN_PLAUSIBLE_BENCHMARK_RATIO
+
+
 def _listing(ad):
     if not isinstance(ad, dict):
         return None
     ad_id = str(ad.get("id") or "").strip()
     if not ad_id or ad.get("status") not in (None, "LIVE"):
+        return None
+    if len(ad_id) == 10 and ad_id.isdigit() and int(ad_id) < MIN_RECENT_10DIGIT_ID:
         return None
     attrs = _attrs_map(ad.get("attributes"))
     prop_type = str(attrs.get("property_type") or "")
@@ -137,6 +157,8 @@ def _listing(ad):
         return None
     postcode = _format_postcode(ad.get("adPostCode"))
     loc_name = re.sub(r",?\s*London\s*$", "", str(ad.get("displayLocation") or "").strip(), flags=re.I).strip(", ")
+    if not loc_name:
+        loc_name = _title_label(title, postcode)
     address = ", ".join(p for p in (loc_name, postcode or "London") if p)
     photos = [ad.get("imageUrl"), *(ad.get("additionalImageUrls") or [])]
     images = list(dict.fromkeys(u for u in photos if isinstance(u, str) and u.startswith("https://")))
@@ -156,6 +178,8 @@ def _listing(ad):
         first_listed=first_listed, first_listed_at=first_listed_at,
         description=description,
     )
+    if not _plausible_rent(listing):
+        return None
     return private_rent_costs(listing)
 
 
@@ -268,7 +292,7 @@ def refine(listing):
         })
     if details.get("rent"):
         listing.rent = float(details["rent"])
-    if not config.RENT_MIN <= listing.rent <= config.MAX_RENT:
+    if not config.RENT_MIN <= listing.rent <= config.MAX_RENT or not _plausible_rent(listing):
         return False
     if SHORT_LET.search(details.get("description") or ""):
         return False
