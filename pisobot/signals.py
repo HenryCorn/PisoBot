@@ -54,8 +54,9 @@ STRENGTH_NAMES = {1: "weak", 2: "medium", 3: "strong"}
 BUSY_SECONDS = 0.25
 SEND_BUDGET_SECONDS = 0.15          # all signals for one batch of cards, before the sends (local reads only)
 LOG_RETENTION_DAYS = 90
-SEARCHED_SOURCES = ("rm", "otmr", "orent", "sr")
+SEARCHED_SOURCES = ("rm", "otmr", "orent", "sr", "fx", "dx", "gt")
 MAX_NEIGHBOURS = 50
+MAX_PORTAL_AGE_DAYS = 365
 
 
 @dataclasses.dataclass(frozen=True)
@@ -219,7 +220,8 @@ def reduced_stale(l, rows=(), today=None, first_listed=None):
     """Portal says reduced, or first listed (the portal's own date) more than 21 days ago, or the archive saw rent cuts."""
     today = today or dt.date.today()
     listed = _date(l.first_listed) or _date(first_listed)
-    days = (today - listed).days if listed else None
+    raw_days = (today - listed).days if listed else None
+    days = raw_days if raw_days is not None and 0 <= raw_days <= MAX_PORTAL_AGE_DAYS else None
     stale = days is not None and days > STALE_DAYS
     reduced = l.update_reason == "reduced"
     cuts = _cuts(rows)

@@ -267,6 +267,17 @@ class OpenRentTests(unittest.TestCase):
                     openrent.search()
             self.assertEqual(page.call_count, 3 if isinstance(payload, dict) else 6)
 
+    def test_single_unpublished_id_in_healthy_batch_skips_stale_id_on_second_snapshot(self):
+        rows = [index_row(700001 + i) for i in range(8)]
+        live_cards = [card(700001 + i) for i in range(1, 8)]  # 700001 just unpublished while CDN HTML lags
+        responses = [index_html(rows), json.dumps(live_cards), "[]"] * 2
+        with patch.object(net, "page", side_effect=responses) as page, \
+                patch("sys.stderr", new_callable=io.StringIO) as error:
+            homes = openrent.search()
+        self.assertEqual(page.call_count, 6)
+        self.assertEqual({h.id for h in homes}, {str(700001 + i) for i in range(1, 8)})
+        self.assertIn("skipping stale/unpublished index ID(s)", error.getvalue())
+
     def test_integer_valued_index_ids_are_canonicalised_before_metadata_requests(self):
         with patch.object(net, "page", side_effect=[
                 index_html([index_row(700001.0)]), json.dumps([card()])]):

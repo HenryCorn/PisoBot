@@ -114,3 +114,22 @@ class GumtreeTests(unittest.TestCase):
         with patch.object(net, "page", return_value=detail_html(
                 "1800009", description=["Lovely room to rent in a friendly house share."])):
             self.assertFalse(gumtree.refine(disguised))
+
+    def test_filters_recycled_bait_ids_implausible_central_scam_rents_slash_studios_and_room_typos(self):
+        ads = [
+            gumtree_ad("1404135321", price="£1,200.00pm", adPostCode="SW1V2AA"),  # recycled pre-2025 10-digit bait ID
+            gumtree_ad("1805997372", price="£1,000.00pm", adPostCode="SW1W8DF",
+                       displayLocation="London", latitude=51.493, longitude=-0.149),  # Westminster 1b <58% median scam
+            gumtree_ad("1805997373", title="One Bedroom/Studio To Rent Gloucester Place",
+                       shortDescription="Bright self-contained flat"),  # slash studio title
+            gumtree_ad("1805997374", title="MEDIUM SIZE BEDROM WITH OWN KITCHEN",
+                       shortDescription="Medium size bedroom to let in split level property"),  # disguised room typo
+            gumtree_ad("1805511371", title="1 Bedroom Flat, Holloway Road, Islington N7 (Ref 483)",
+                       price="£1,350.00pm", adPostCode="N76NJ", displayLocation="London",
+                       latitude=51.556, longitude=-0.116),  # legitimate flat with bare 'London' displayLocation
+        ]
+        with patch.object(net, "page", return_value=search_html(ads, total=5)):
+            homes = gumtree.search()
+        self.assertEqual([h.id for h in homes], ["1805511371"])
+        self.assertEqual(homes[0].address, "1 Bedroom Flat, Holloway Road, Islington, N7 6NJ")
+

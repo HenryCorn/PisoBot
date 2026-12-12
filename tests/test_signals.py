@@ -97,6 +97,12 @@ class ReducedStaleTests(unittest.TestCase):
     def test_idea_is_never_above_asking(self):
         self.assertIn("about £1,420", signals.reduced_stale(flat(rent=1500, first_listed="2026-09-01"), today=TODAY).idea)
 
+    def test_relic_portal_listing_slot_date_is_ignored(self):
+        self.assertIsNone(signals.reduced_stale(flat(first_listed="2010-08-23"), today=TODAY))
+        s = signals.reduced_stale(flat(first_listed="2010-08-23", update_reason="reduced", update_date="2026-11-10"), today=TODAY)
+        self.assertNotIn("5923", s.evidence)
+        self.assertNotIn("first listed", s.evidence)
+
 
 class BackOnMarketTests(unittest.TestCase):
     def rows(self, *items):
