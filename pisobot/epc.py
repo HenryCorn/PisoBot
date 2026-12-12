@@ -542,8 +542,8 @@ def annotate(listing, epc=None):
 # ---------------------------------------------------------------- value against recent portal-stated adverts
 
 def area_used(listing):
-    """An area we would stand behind: from the advert or an exact certificate, never a range."""
-    return listing.floor_area_m2 if getattr(listing, "area_source", None) in ("advert", "epc") or \
+    """An area we would stand behind: from the advert, exact certificate or checked floorplan, never a range."""
+    return listing.floor_area_m2 if getattr(listing, "area_source", None) in ("advert", "epc", "floorplan") or \
         (listing.floor_area_m2 and not listing.epc) else None
 
 
@@ -551,8 +551,8 @@ def value_against(listing, scan):
     """{'per_m2', 'percentile', 'n', 'district', 'beds', 'peers'} - the share of comparable adverts (same bedroom
     count, same postcode district) that this one is roomier than, by area per pound. None when the rent or area is
     missing or fewer than MIN_COMPARABLES others have an area. 'Roomier' = more m2 per £ rent. `scan` holds the
-    comparables; the pipeline passes recently seen adverts whose area the PORTAL stated, so no derived certificate area is
-    ever used as a comparable."""
+    comparables; the pipeline passes recently seen adverts whose area the PORTAL stated, so no derived certificate or
+    floorplan area is ever used as a comparable."""
     area = area_used(listing)
     if not listing.rent or not area:
         return None
@@ -648,8 +648,8 @@ def card_line(listing, today=None):
     source = getattr(listing, "area_source", None)
     if area and source == "epc":
         parts.append(f"{area:g} m² (EPC {_year(result.get('date'))})")
-    elif area and source == "advert":
-        parts.append(f"{area:g} m² (advert)")
+    elif area and source in ("advert", "floorplan"):
+        parts.append(f"{area:g} m² ({source})")
         if result.get("match") == "exact" and result.get("advert_area") and \
                 abs(result["low"] - result["advert_area"]) > max(4, 0.15 * result["advert_area"]):
             parts.append(f"⚠ EPC says {result['low']:g} m²")
