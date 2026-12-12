@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -256,9 +257,46 @@ def _record(l, today, alerted, prev=None):
               "lat": l.lat, "lng": l.lng, "address": l.address}
     if l.tenure == "rent":
         record["rent"] = l.rent   # price drops compare advertised rent: bills estimates vary per listing
+        if prev.get("dropped_at") == today and prev.get("rent") == l.rent:
+            record["dropped_at"] = today
+            record["dropped_from"] = prev.get("dropped_from")
     if prev.get("delivery_intent") is not None:
         record["delivery_intent"] = prev["delivery_intent"]  # never invent a newer delivery receipt
     return record
+
+
+def _street_key(address):
+    head = (address or "").split(",", 1)[0].lower()
+    head = re.sub(r"\b(?:flat|apt|apartment|unit)\s*\w+\b", "", head)
+    tokens = [w for w in re.findall(r"[a-z0-9]+", head) if w not in ("london", "the")]
+    return " ".join(tokens[:3])
+
+
+def _duplicate_drop(l, prev, seen, today):
+    """Key of another syndication that already alerted the same rental price cut today, else None."""
+    if l.tenure != "rent" or l.rent is None or l.lat is None or l.lng is None or not prev:
+        return None
+    old_rent = prev.get("rent")
+    if old_rent is None:
+        return None
+    street = _street_key(l.address)
+    for key, other in seen.items():
+        if key == l.key or not other.get("alerted") or other.get("dropped_at") != today:
+            continue
+        if other.get("beds") != l.bedrooms or other.get("rent") is None or other.get("dropped_from") is None:
+            continue
+        if abs(float(other["rent"]) - float(l.rent)) > 2 or abs(float(other["dropped_from"]) - float(old_rent)) > 5:
+            continue
+        if other.get("lat") is None or other.get("lng") is None:
+            continue
+        dist_km = _km(l.lat, l.lng, other["lat"], other["lng"])
+        if dist_km > 0.05:
+            continue
+        other_street = _street_key(other.get("address"))
+        if dist_km <= 0.015 or (street and other_street and (
+                street == other_street or street in other_street or other_street in street)):
+            return key
+    return None
 
 
 def price_dropped(l, prev):
@@ -811,28 +849,34 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
               f"{l.bedrooms}b {l.address[:60]} {l.url}")
         if not live:
             continue
-        _ensure_photos(l)
-        if reason == "new" and archive.enabled():
-            _set_urgency(l)
-        alert_budget["attempts"] = attempts_left - 1
-        try:
-            if reason == "new":
-                sent_card = telegram.send_listing(l, reason)
-                send_state = "sent"
-            else:
-                send_state = _send_change(l, reason)
-                if send_state in ("busy", "rejected"):
-                    continue
-        except RuntimeError as ex:
-            if not (watch and rentals and os.environ.get("STORAGE") == "local"):
-                raise
-            print(f"Listing delivery failed for {l.key}: {telegram.delivery_failure_label(ex)}",
-                  file=sys.stderr)
-            delivery_errors.append(ex)
-            if local_rentals:
-                archive.record_delivery_failure(person_id, l.key, settings)
-            telegram.throttle()
-            continue
+        prev_record = seen.get(l.key)
+        prior_drop = _duplicate_drop(l, prev_record, seen, today) if reason == "drop" else None
+        if prior_drop:
+            print(f"  ~ [drop] suppressed cross-portal duplicate of {prior_drop} ({l.key})")
+            send_state = "told"
+        else:
+            _ensure_photos(l)
+            if reason == "new" and archive.enabled():
+                _set_urgency(l)
+            alert_budget["attempts"] = attempts_left - 1
+            try:
+                if reason == "new":
+                    sent_card = telegram.send_listing(l, reason)
+                    send_state = "sent"
+                else:
+                    send_state = _send_change(l, reason)
+                    if send_state in ("busy", "rejected"):
+                        continue
+            except RuntimeError as ex:
+                if not (watch and rentals and os.environ.get("STORAGE") == "local"):
+                    raise
+                print(f"Listing delivery failed for {l.key}: {telegram.delivery_failure_label(ex)}",
+                      file=sys.stderr)
+                delivery_errors.append(ex)
+                if local_rentals:
+                    archive.record_delivery_failure(person_id, l.key, settings)
+                telegram.throttle()
+                continue
         if send_state == "sent":
             alert_budget["remaining"] -= 1
             if timing.enabled():
@@ -849,7 +893,10 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                     print(f"signal capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
             if reason == "new" and facts.enabled():           # an environment check and a list append; no I/O before the receipt
                 accepted_cards.append((l, sent_card))
-        seen[l.key] = _record(l, today, alerted=True, prev=seen.get(l.key))
+        seen[l.key] = _record(l, today, alerted=True, prev=prev_record)
+        if reason == "drop" and send_state == "sent" and prev_record and prev_record.get("rent") is not None:
+            seen[l.key]["dropped_at"] = today
+            seen[l.key]["dropped_from"] = prev_record["rent"]
         if local_rentals:
             token = archive.intent_token(person_id, l.key)
             if token:
