@@ -151,7 +151,15 @@ def age_text(l, today=None):
         return ""
     if days < 0:
         return ""
-    return f"{verb} " + ("today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago")
+    age = "today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago"
+    if config.rental_edge() and l.update_reason == "added":
+        try:
+            first = dt.date.fromisoformat(opportunity.listing_date(l))
+            if (today - first).days > days + 2:
+                return f"Updated {age} · first listed {first:%d %b %Y}"
+        except (TypeError, ValueError):
+            pass
+    return f"{verb} {age}"
 
 
 LISTED_AGO_HOURS = 3
@@ -254,6 +262,8 @@ def format_listing(l, reason="new", rank=None, flags=""):
     title.append(f'<a href="{e(l.url)}">{e(l.address.split(",")[0][:90])}</a>')
     lines = [head + "<b>" + " · ".join(title) + (" " + e(flags) if flags else "") + "</b>"]
     lines += finance_lines(l)
+    if l.other_portal:
+        lines.append(f"Possible repeat of today's {e(l.other_portal)} alert · confirm unit and bills")
     if l.opportunity:
         lines.append(e(opportunity.line(l)))
     lines.append(facts_line(l))

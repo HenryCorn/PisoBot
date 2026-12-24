@@ -149,6 +149,7 @@ class Listing:
     urgency: Optional[str] = None     # "top" for a top-tier new match (renter.tier), else None
     opportunity: Optional["Assessment"] = None
     quiet_match: bool = False
+    other_portal: Optional[str] = None
 
     @property
     def key(self):

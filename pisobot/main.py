@@ -643,7 +643,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     enrich.assign_crime_percentiles(matches)
 
     # 2. Saved/hidden choices (recorded instantly by the Worker) apply to these matches
-    today = dt.date.today().isoformat()
+    today = _now()[:10] if edge else dt.date.today().isoformat()
     known = {k: {"lat": v.get("lat"), "lng": v.get("lng"), "url": v.get("url"),
                  "address": v.get("address", ""), "cost": v.get("cost")} for k, v in seen.items()}
     known.update({l.key: {"lat": l.lat, "lng": l.lng, "url": l.url, "address": l.address,
@@ -881,7 +881,10 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             print(f"  ~ [drop] suppressed cross-portal duplicate of {prior_drop} ({l.key})")
             send_state = "told"
         else:
-            l.quiet_match = edge and focus and reason == "new" and not opportunity.priority(l)
+            if edge and reason == "new":
+                with contextlib.suppress(AttributeError, TypeError, ValueError):
+                    l.other_portal = opportunity.other_portal(l, seen, today)
+                l.quiet_match = bool(l.other_portal) or (focus and not opportunity.priority(l))
             if not opportunity.priority(l) and not l.quiet_match:
                 _ensure_photos(l)
             if ((reason == "new" and not edge) or opportunity.priority(l)) and archive.enabled():
@@ -923,7 +926,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                 accepted_cards.append((l, sent_card))
         seen[l.key] = _record(l, today, alerted=True, prev=prev_record)
         if edge and reason == "new" and send_state == "sent":
-            seen[l.key]["lead"] = {"priority": opportunity.priority(l), "station": l.station,
+            seen[l.key]["lead"] = {"priority": opportunity.priority(l), "station": l.station, "agent": l.agent,
                                    "via": "radar" if radar else "sweep" if sweep else "head"}
         if reason == "drop" and send_state == "sent" and prev_record and prev_record.get("rent") is not None:
             seen[l.key]["dropped_at"] = today

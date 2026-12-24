@@ -266,6 +266,10 @@ or reset anyone's baseline. Cloud reports are unaffected.
   must pass freshness and quality checks. Recency alone is not enough. Priority alerts send
   text and actions before media. `/set urgent on` remains the only quiet-hours override for
   top matches.
+  A new “added” date cannot make an older original listing look fresh. If the same person
+  already received a likely copy on the other major portal today (matching street, pin,
+  agency, bedrooms and rent), the second card is labelled and silent. Each advert keeps
+  its own link, buttons and delivery receipt.
 - **Price evidence:** a nearby median requires six distinct active private asks and at least
   three prices, first seen within 30 days and observed within seven, within 1.2 km and with the
   same bedrooms and studio status. Likely repeats, conflicting known furnishing, risk flags,
