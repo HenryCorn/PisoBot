@@ -10,7 +10,7 @@ import html
 import math
 import re
 
-from . import archive, config, ranking, tracker
+from . import archive, config, opportunity, ranking, tracker
 
 FIELDS = {   # name: (label, example)
     "name": ("Name", "Alex Smith"),
@@ -363,7 +363,7 @@ def tier(l, chat_id, at=None):
     if l.tenure != "rent":
         return None
     if l.opportunity is not None:
-        return "top" if l.opportunity.priority else None
+        return "top" if opportunity.priority(l) else None
     if l.first_listed_at:
         try:
             listed = dt.datetime.fromisoformat(l.first_listed_at)

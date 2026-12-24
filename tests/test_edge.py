@@ -20,6 +20,16 @@ from test_wp3 import NOW, publish
 
 
 class ValueTests(ArchiveBase):
+    def test_added_today_does_not_reset_an_older_listing_but_a_reduction_can(self):
+        flat = home(1, 1200)
+        flat.first_listed = "2026-01-15"
+        flat.update_reason, flat.update_date = "added", NOW.date().isoformat()
+        self.assertEqual(telegram.age_text(flat, NOW.date()), "Updated today · first listed 15 Jan 2026")
+        self.assertFalse(opportunity.assess(flat, today=NOW.date()).priority)
+        flat.update_reason = "reduced"
+        self.assertEqual(telegram.age_text(flat, NOW.date()), "Reduced today")
+        self.assertTrue(opportunity.assess(flat, today=NOW.date()).priority)
+
     def test_roomier_cheaper_flat_wins_even_with_five_more_minutes(self):
         big = advert(1, 1500, floor_area_m2=50, travel_minutes=35, crime_score=45)
         small = advert(2, 1600, floor_area_m2=31, travel_minutes=30, crime_score=45)
@@ -70,6 +80,32 @@ class ValueTests(ArchiveBase):
 
 
 class RadarTests(JudgingBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {"EXTRACT_DISABLE": "1"}))
+
+    def test_syndication_is_quiet_only_after_a_matching_card_is_delivered(self):
+        pair = [advert(n, 1250, source, address="12 Sample Road, London E5", agent=office)
+                for n, source, office in ((1, "rm", "Example North"), (2, "otmr", "Example North Lettings"))]
+        archive.upsert(pair, "head")
+        with patch.object(main.SOURCES["otmr"], "refine", return_value=True), \
+                patch.object(telegram, "send_listing", return_value={}) as send:
+            main._run(["rm", "otmr"], False, False, rentals=True, watch=True, prefetched=(pair, []))
+        first, second = [call.args[0] for call in send.call_args_list]
+        self.assertFalse(first.quiet_match)
+        self.assertTrue(second.quiet_match)
+        self.assertFalse(opportunity.priority(second))
+        self.assertIsNone(renter.tier(second, OWNER))
+        self.assertIn("Possible repeat", telegram.format_listing(second))
+        self.assertEqual(self.seen(), {"rm:1", "otmr:2"})
+        seen = main.load_seen()
+        pair[1].agent = "Another firm"
+        self.assertIsNone(opportunity.other_portal(pair[1], seen, main._now()[:10]))
+        pair[1].agent = pair[0].agent
+        self.assertIsNone(opportunity.other_portal(pair[1], seen, "2020-01-01"))
+        seen["rm:1"].pop("lead")
+        self.assertIsNone(opportunity.other_portal(pair[1], seen, main._now()[:10]))
+
     def test_service_spends_the_spare_page_halfway_through_the_start_to_start_interval(self):
         watcher = watch.Watcher(["rm", "sr"])
         stop, events, clock = threading.Event(), [], Mock()

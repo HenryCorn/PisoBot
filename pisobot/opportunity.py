@@ -50,6 +50,45 @@ def identities(address, lat, lng, rent, image):
         yield image.split("?")[0]
 
 
+def _branch_words(name):
+    return set(re.findall(r"[a-z]{3,}", (name or "").lower())) - {
+        "the", "and", "ltd", "estate", "agents", "lettings", "london", "properties", "property"}
+
+
+def other_portal(home, seen, today):
+    """Only quiet a likely syndication after the other portal's card was actually delivered."""
+    peer = {"rm": "otmr", "otmr": "rm"}.get(home.source)
+    office = _branch_words(home.agent)
+    if not peer or not office or not home.outcode or None in (home.lat, home.lng, home.rent):
+        return None
+    address = re.sub(r"[^a-z0-9]", "", home.address.split(",")[0].lower())
+    if len(address) < 8:
+        return None
+    for key, row in seen.items():
+        lead = row.get("lead")
+        if (not lead or not key.startswith(peer + ":") or not row.get("alerted")
+                or str(row.get("first", ""))[:10] != today or row.get("beds") != home.bedrooms
+                or row.get("rent") != home.rent or None in (row.get("lat"), row.get("lng"))):
+            continue
+        if (round(row["lat"], 4), round(row["lng"], 4)) != (round(home.lat, 4), round(home.lng, 4)):
+            continue
+        old = (row.get("address") or "").lower()
+        if address != re.sub(r"[^a-z0-9]", "", old.split(",")[0]) or home.outcode.lower() not in old:
+            continue
+        other = _branch_words(lead.get("agent"))
+        if office == other or len(office & other) >= 2:
+            return "Rightmove" if peer == "rm" else "OnTheMarket"
+    return None
+
+
+def listing_date(home):
+    # A portal may bump an old ad with an "added today" update. Only a real reduction gets a new clock.
+    first = home.first_listed or (home.first_listed_at or "")[:10]
+    if home.update_reason == "reduced" and home.update_date:
+        return home.update_date
+    return first or home.update_date
+
+
 def _peer(row, home, furniture, flags):
     data = json.loads(row["data"])
     if (data.get("scheme") != PRIVATE_RENT or bool(data.get("studio")) != home.studio
@@ -175,7 +214,7 @@ def assess(home, comparison=None, move_mismatch=False, today=None):
     score -= 8 * len(home.red_flags) + 8 * int(move_mismatch)
     score -= 2 * int(home.commute_cost_monthly is None)
     fit = max(0, min(100, round(score)))
-    updated = home.update_date or home.first_listed or home.first_listed_at
+    updated = listing_date(home)
     stale = bool(updated and str(updated)[:10] < (today - dt.timedelta(days=2)).isoformat())
     doubtful = (not home.rent or home.travel_minutes is None or home.crime_score is None or "location" in home.estimated
                 or home.red_flags or home.check_notes or suspicious or move_mismatch
@@ -186,7 +225,7 @@ def assess(home, comparison=None, move_mismatch=False, today=None):
 
 def priority(home):
     result = getattr(home, "opportunity", None)
-    return bool(result and result.priority)
+    return bool(result and result.priority and not home.other_portal)
 
 
 def line(home):
