@@ -1,4 +1,5 @@
 """Advertised rent is the hard limit; bills are estimated from the council tax band and shown."""
+import datetime as dt
 import json
 import unittest
 from unittest.mock import patch
@@ -205,13 +206,14 @@ class PriceDropTests(unittest.TestCase):
         self.assertNotIn("rent", main._record(sale, "2026-11-10", True))
 
     def test_price_cut_tag_uses_rent_for_rentals(self):
+        now = dt.datetime(2026, 11, 2)  # isolate the price change from the 45-day staleness tag
         l = flat(1500, address="Somewhere, London")
         costs.compute(l)
         seen = {"first": "2026-11-01T10:00", "cost": 1700, "rent": 1500}     # all-in "fell" by 100+
-        self.assertIsNone(intelligence.deal_hunter_signals(l, seen))
+        self.assertIsNone(intelligence.deal_hunter_signals(l, seen, now))
         seen["rent"] = 1540
-        self.assertEqual(intelligence.deal_hunter_signals(l, seen), "🏷️ Price cut (-£40/mo)")
-        self.assertIsNone(intelligence.deal_hunter_signals(l, {"first": "2026-11-01T10:00", "cost": 3000}))
+        self.assertEqual(intelligence.deal_hunter_signals(l, seen, now), "🏷️ Price cut (-£40/mo)")
+        self.assertIsNone(intelligence.deal_hunter_signals(l, {"first": "2026-11-01T10:00", "cost": 3000}, now))
         sale = Listing("stb", "9", "u", "a", 1, "SO", monthly_cost=1000)
         self.assertEqual(intelligence.deal_hunter_signals(sale, {"first": "2026-11-01T10:00", "cost": 1050}),
                          "🏷️ Price cut (-£50/mo)")

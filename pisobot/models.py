@@ -1,9 +1,12 @@
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from . import config, rental_text
+
+if TYPE_CHECKING:
+    from .opportunity import Assessment
 
 LONDON_AREAS = {
     "E1": "Whitechapel / Stepney", "E2": "Bethnal Green", "E3": "Bow", "E4": "Chingford",
@@ -130,6 +133,7 @@ class Listing:
     station: Optional[str] = None     # first station boarded
     walk_minutes: Optional[int] = None
     commute_cost_monthly: Optional[int] = None
+    fare_pence: Optional[int] = None
     crime_score: Optional[int] = None
     crime_percentile: Optional[float] = None
 
@@ -143,6 +147,8 @@ class Listing:
     vibes: list = field(default_factory=list)
     livability_tags: list = field(default_factory=list)
     urgency: Optional[str] = None     # "top" for a top-tier new match (renter.tier), else None
+    opportunity: Optional["Assessment"] = None
+    quiet_match: bool = False
 
     @property
     def key(self):

@@ -18,6 +18,10 @@ def _load_dotenv(path=os.path.join(os.path.dirname(__file__), "..", ".env")):
 _load_dotenv()
 
 
+def rental_edge():
+    return os.environ.get("STORAGE") == "local" and os.environ.get("RENTAL_EDGE", "1") == "1"
+
+
 def _env(name, default, cast=float):
     raw = os.environ.get(name)
     return cast(raw) if raw not in (None, "") else default

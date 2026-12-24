@@ -30,7 +30,7 @@ import sqlite3
 import uuid
 from zoneinfo import ZoneInfo
 
-from . import archive, localdb, tgtext, users
+from . import archive, config, localdb, tgtext, users
 
 LONDON = ZoneInfo("Europe/London")
 DDL = """
@@ -489,6 +489,14 @@ def due_reminders(at=None):
     was it?). A reminder whose moment passed while the bot was down is skipped, not sent late."""
     at = at or now()
     out = []
+    local = at.astimezone(LONDON)
+    if config.rental_edge() and local.weekday() < 6 and 9 <= local.hour < 18 and value("profile.chase") != "no":
+        for row in query("SELECT * FROM pipeline WHERE stage='enquired' AND updated_at BETWEEN ? AND ? "
+                         "AND told_status IS NOT 'unseen' AND reminded NOT LIKE '%chase%' ORDER BY updated_at LIMIT 5",
+                         _iso(at - dt.timedelta(days=3)), _iso(at - dt.timedelta(hours=24))):
+            out.append((row["key"], "chase", f"✉️ {_home(row)}\nNo viewing recorded. If you haven't heard back, "
+                        "call about the next slot or a cancellation. /ready chase no turns off follow-ups.",
+                        {"inline_keyboard": [card_row("enquired", row["sid"])]}))
     for row in query("SELECT * FROM pipeline WHERE stage = 'viewing' AND viewing_at IS NOT NULL"):
         when = dt.datetime.fromisoformat(row["viewing_at"])
         flags = set((row["reminded"] or "").split(","))

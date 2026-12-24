@@ -649,7 +649,8 @@ class SupervisorTests(Base):
 # ---------------------------------------------------------------- off is off: the release code path, compared
 
 def release_module(name, relative):
-    source = subprocess.check_output(["git", "-C", str(ROOT), "show", f"origin/release-archive-pipeline:{relative}"],
+    # Pre-floorplan release with the same cross-portal price-drop receipts as the current watcher.
+    source = subprocess.check_output(["git", "-C", str(ROOT), "show", f"5dd595735be86fc8b5c5f30d88d43e60ddb683c3:{relative}"],
                                      text=True, stderr=subprocess.DEVNULL)
     module = types.ModuleType(f"pisobot._release_{name}")
     module.__file__ = str(ROOT / relative)
@@ -721,7 +722,7 @@ class OffEquivalenceTests(Base):
             self.skipTest("release code not available from git")
         release_watch.pipeline = release_main
         users.register(FRIEND, "Bea", "TheBeatifulest")
-        with patch.dict(os.environ, {}, clear=False):
+        with patch.dict(os.environ, {"RENTAL_EDGE": "0"}, clear=False):
             for name in ("EPC_API_TOKEN", "EPC_TOKEN"):
                 os.environ.pop(name, None)
             self.assertFalse(facts.enabled())

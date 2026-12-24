@@ -11,6 +11,8 @@ def cost_scale(l):
 
 def score(l):
     """Lower is better. Weighted mix of cost (incl. known commute fares), commute friction, and crime."""
+    if getattr(l, "opportunity", None) is not None:
+        return 1 - l.opportunity.fit / 100
     w = config.RANK_WEIGHTS
     commute = l.commute_friction if getattr(l, "commute_friction", None) is not None else (l.travel_minutes or 0)
     commute_fare = getattr(l, "commute_cost_monthly", None) or 0

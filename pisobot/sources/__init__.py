@@ -79,6 +79,18 @@ def detail_fields(blob):
 PRIVATE_RENT = "Private rent"
 
 
+def affordable_scheme(listing):
+    return (listing.tenure == "rent" and listing.source in ("lq", "stb")
+            and listing.scheme in ("London Living Rent", "Rent to Buy"))
+
+
+def below_minimum(listing):
+    # The default £1,000 floor is a room heuristic, not a price floor on regulated rents.
+    if config.rental_edge() and affordable_scheme(listing) and config.RENT_MIN == 1000:
+        return listing.rent <= 0
+    return listing.rent < config.RENT_MIN
+
+
 def monthly_rent(amount, frequency):
     """Portal rent in £/month; weekly and yearly prices are converted."""
     if not amount:
@@ -193,7 +205,7 @@ def rental_filters():
 
 
 def rental_in_scope(listing):
-    if (listing.rent is None or not config.RENT_MIN <= listing.rent <= config.MAX_RENT
+    if (listing.rent is None or below_minimum(listing) or listing.rent > config.MAX_RENT
             or listing.bedrooms < max(1, config.MIN_BEDROOMS)
             or listing.lat is None or listing.lng is None):
         return False

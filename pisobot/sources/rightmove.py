@@ -100,9 +100,9 @@ def _total(results):
     return int(str(results.get("resultCount", "0")).replace(",", "") or 0)
 
 
-def search():
+def search(page_limit=None):
     out, seen = [], set()
-    for page in range(config.RENT_MAX_PAGES):
+    for page in range(config.RENT_MAX_PAGES if page_limit is None else page_limit):
         html = net.page(f"{BASE}/property-to-rent/find.html", params=_params(page * PAGE_SIZE))
         results = _results(html)
         if results is None:
@@ -146,7 +146,9 @@ def band_page(low, high, page):
             "more": (page + 1) * PAGE_SIZE < min(total, MAX_INDEX)}
 
 
-def fetch():
+def fetch(page_limit=None):
+    if page_limit is not None:
+        return search(page_limit)  # a partial watch page must not replace a full search in the cache
     return cached_search("rm", search)
 
 

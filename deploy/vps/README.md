@@ -242,6 +242,72 @@ After deployment, keep the old soak observations and start a new 24-hour
 observation window for this version, including a settings change during a scan,
 independent Save/Hide actions, and a service restart without duplicate alerts.
 
+## Rental edge
+
+On the Pi/local watcher, `RENTAL_EDGE=1` is the default. Set `RENTAL_EDGE=0` to return to
+classic page allocation, ranking and alert delivery. It does not change the search fingerprint
+or reset anyone's baseline. Cloud reports are unaffected.
+
+- **Search:** with deep sweeps enabled and at least two search pages, the service reserves one
+  Rightmove and one OnTheMarket page from each configured search, for the portals in use.
+  About halfway between scan starts it reads the newest page across the sweep radius. At three
+  pages that is two regular pages and one wide page, not four. A wider-than-sweep search keeps
+  its normal pages. Overruns may skip the extra pass. Only changed or unjudged adverts are
+  evaluated after that person's baselines are ready. It shares the full scan's alert allowance,
+  exact TfL checks, price caps, hidden homes and durable delivery state. `/status` includes the
+  last wide scan; `ALERT_TIMING=1` adds publication-to-alert results where timestamps exist.
+  The default £1,000 room heuristic does not reject positive London Living Rent or Rent to Buy
+  prices identified by the L&Q and ShareToBuy scheme adapters. Custom minimums still apply.
+- **Fit, not probability:** `Fit /100` ranks already-qualified homes using rent with bills, known
+  commuting fares, travel friction, space, location, preferences, move-in timing and warnings.
+  Within the scoring limits, £100/month, 10 m² or 12½ commute minutes each move the score by
+  five points. Missing area is neutral; unknown fares are not a promise of free travel. The
+  `budget` cap still means rent + bills, **not** fares. A priority match needs at least 76 and
+  must pass freshness and quality checks. Recency alone is not enough. Priority alerts send
+  text and actions before media. `/set urgent on` remains the only quiet-hours override for
+  top matches.
+- **Price evidence:** a nearby median requires six distinct active private asks and at least
+  three prices, first seen within 30 days and observed within seven, within 1.2 km and with the
+  same bedrooms and studio status. Likely repeats, conflicting known furnishing, risk flags,
+  substantially different known walks or sizes are excluded. Prefer six known sizes within
+  20%; otherwise label the size uncertainty. Comparisons are time-bounded and use only local
+  data. This is a **price-capped sample of asking rents**, not an estimate of achieved rent or
+  an unrestricted market valuation. A missing sample produces no discount claim.
+
+| Command | What it does |
+| --- | --- |
+| `/edge` | Ranks matching postcode districts by estimated monthly cost and actual commute. Tracks confirmed bookings per ten new alerts from this version using your own `/pipeline` and delivery records. |
+| `/agents` | Offices on matching adverts, bookings, relistings and which ad was first seen among suspected cross-portal copies. This is an observation, not a promise of early access. |
+| `/leads` | Recent price cuts, reappearances, scheme listings, pre-portal leads and links to register yourself. A reappearance does not prove a let fell through. |
+| `/lead 1 bed E17 £1450 pcm` | Pre-screen one pasted alert. No details are fetched; confirm bills, travel and availability. |
+| `/ready 1500` | Example cash needed and affordability check at that rent, without storing income or receiving documents. `/ready` uses your rent cap. |
+| `/ready slots Tue 18:00; Sat 11:30` | Propose up to two UK viewing times in **Enquiry text**. Past slots expire. `/ready video yes` requests a video viewing. You always send the draft yourself. |
+| `/ready days 12` | Estimate fares for 12 return commutes/month (default 20); doesn't change the budget gate. |
+| `/ready focus yes` | Ordinary new matches arrive silently as text with buttons. Price changes and priority alerts keep their own notification rules. |
+| `/ready chase no` | Disable the one-off follow-up for enquiries still awaiting a booking after 24–72 hours, Mon–Sat 09:00–18:00 UK. |
+
+`/ready docs yes`, `/ready funds yes` and `/ready guarantor yes` are checklist confirmations.
+Only document readiness and viewing choices from `/ready` can appear in your enquiry draft.
+Use `no` or `clear` to undo a choice. These fields are private to the profile and changing them
+does not silence the next scan.
+
+**Photo previews:** the supervised post-alert worker can send one silent reply with up to three
+photos of a new priority match. It checks brightness and possible photo reuse locally. It keeps
+image fingerprints for a rolling 30-day comparison, not raw gallery images. A repeated image
+may just mean syndication. Optional `LOCAL_VISION_MODEL` names an already installed, local-only
+Ollama vision model at `127.0.0.1:11434` (no proxy or redirects). This is off by default; no
+model is installed automatically. Only fixed visual cues are shown; verify them in person.
+
+**Optional agency inbox:** point `LEAD_MAILDIR` to a dedicated, read-only Maildir accessible to
+the service outside the app state directory. Have your mail service deliver only authenticated
+property alerts there. The bot never logs into an account. It looks at the newest 30 files in
+`new/` from the past 48 hours (256 KiB each at most) and sends up to three owner-only summaries
+per tick. See `pisobot/leads.py` for default sender domains; `LEAD_DOMAINS` adds a comma-separated
+list. From headers are not authentication. No attachments, sender names, tracking links or
+unfiltered mail content are relayed. Only the most recent 128 deduplication hashes are retained.
+Without a Maildir use `/lead`. Check portal terms before enabling any source. On a provisioned Pi,
+update the installed migration kit's env allowlist before adding new variables to the env file.
+
 ## Market archive and deep sweep
 
 Every advert a scan fetches is remembered in the primary database (tables `adverts`,
