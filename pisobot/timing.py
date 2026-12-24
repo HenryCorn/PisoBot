@@ -6,7 +6,7 @@ One row per alert Telegram accepted (VPS, STORAGE=local), in the primary SQLite 
   first_fetch_at  when this bot first fetched the advert (the archive's first_seen, which the release
                   already records; this module adds no second copy)
   sent_at         when Telegram accepted the card (taken in memory at that instant)
-  via             "head" (full cycle) or "sweep" (deep-sweep judging)
+  via             "head" (full cycle), "radar" (wide page) or "sweep" (deep-sweep judging)
 
 DELIVERY COMES FIRST, and so does the run lock. `_run` only CAPTURES a row in memory (capture(), no I/O) at the moment
 Telegram accepts a card and parks it in an in-memory buffer (defer()); the watcher writes the buffer (flush()) after the
@@ -184,7 +184,8 @@ def report(days=WINDOW_DAYS, now=None):
         mine = [r for r in rows if r["source"] == source]
         portal = [m for r in mine if (m := _minutes(r["sent_at"], r["listed_at"])) is not None and m >= 0]
         fetch = [m for r in mine if (m := _minutes(r["sent_at"], r["first_fetch_at"])) is not None and m >= 0]
-        out[source] = {"alerts": len(mine),
+        out[source] = {"alerts": len(mine), "radar": sum(r["via"] == "radar" for r in mine),
+                       "within_ten": sum(m <= 10 for m in portal),
                        "portal_n": len(portal), "portal_median": percentile(portal, 50), "portal_p90": percentile(portal, 90),
                        "fetch_n": len(fetch), "fetch_median": percentile(fetch, 50), "fetch_p90": percentile(fetch, 90)}
     return out
@@ -211,6 +212,12 @@ def status_lines(now=None):
                       if r["portal_n"] else "portal listing time not published")
             lines.append(f"• {name}: {r['alerts']} alerts · {portal} · "
                          f"{_fmt(r['fetch_median'])} / {_fmt(r['fetch_p90'])} from our first sight")
+        timed = sum(r["portal_n"] for r in data.values())
+        if timed:
+            lines.append(f"Within 10 min of publication: {sum(r['within_ten'] for r in data.values())}/{timed} timed")
+        radar = sum(r["radar"] for r in data.values())
+        if radar:
+            lines.append(f"Wide radar delivered {radar} of these new alerts.")
         return lines
     except Exception as ex:
         log.warning("timing: status unavailable (%s)", net.sanitize_error(ex))

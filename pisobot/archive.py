@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS adverts (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS adverts_source_status ON adverts (source, status);
+CREATE INDEX IF NOT EXISTS adverts_nearby ON adverts (bedrooms, lat, lng) WHERE status = 'active' AND rent > 0;
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY,
     key TEXT NOT NULL,
@@ -479,6 +480,18 @@ def verdicts_since(chat_id, days, at=None, settings=None):
             sql += " AND settings = ?"
             params.append(settings)
         return _rows(db, sql, *params)
+
+
+def unjudged(chat_id, listings, settings):
+    """Shortlist a single fresh page. upsert has already invalidated changed facts and reactivations."""
+    if not listings:
+        return []
+    marks = ",".join("?" for _ in listings)
+    with _db() as db:
+        done = {r[0] for r in db.execute(
+            f"SELECT key FROM verdicts WHERE chat_id=? AND settings=? AND outcome NOT IN {RETRY} "
+            f"AND key IN ({marks})", (str(chat_id), settings, *(l.key for l in listings)))}
+    return [l for l in listings if l.key not in done]
 
 
 def pending(chat_id, sources, settings, limit, skip=(), *, drainage=False, at=None, exclude_intents=False):

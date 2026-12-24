@@ -20,14 +20,17 @@ FIELDS = {   # name: (label, example)
     "pets": ("Pets", "none"),
     "smoker": ("Smoker", "no"),
     "references": ("References", "employer and previous landlord"),
-    "notes": ("Anything else", "can pay 6 months upfront"),
+    "notes": ("Anything else", "looking for a long-term home"),
 }
+PREP = {"docs": "Documents ready", "funds": "Move-in funds ready", "guarantor": "Guarantor available",
+        "video": "Request video viewing", "chase": "Next-day enquiry reminder",
+        "focus": "Silent text for ordinary new matches"}
 ALIASES = {"move": "movein", "move-in": "movein", "move_in": "movein", "occupation": "job", "work": "job",
            "pet": "pets", "smoking": "smoker", "refs": "references", "reference": "references",
            "other": "notes", "note": "notes", "else": "notes"}
 PORTALS = {"rm": "Rightmove", "zp": "Zoopla", "orent": "OpenRent", "sr": "SpareRoom", "otmr": "OnTheMarket",
            "otm": "OnTheMarket", "fx": "Foxtons", "gt": "Gumtree", "dx": "Dexters",
-           "stbr": "Share to Buy", "lqr": "L&Q"}
+           "stbr": "Share to Buy", "lqr": "L&Q", "stb": "Share to Buy", "lq": "L&Q"}
 TOP_HOURS = 3          # first listed within this many hours: top tier
 TOP_SHARE = 0.2        # ... or a score in the best fifth of the person's recent matches
 TOP_DAYS = 14
@@ -44,7 +47,8 @@ def field_name(word):
 
 
 def profile():
-    return {name: tracker.value(f"profile.{name}") for name in FIELDS}
+    stored = {r["name"]: r["value"] for r in tracker.query("SELECT name,value FROM renter WHERE name LIKE 'profile.%'")}
+    return {name: stored.get(f"profile.{name}") for name in (*FIELDS, *PREP, "slots", "days")}
 
 
 def set_field(name, raw, today=None):
@@ -138,6 +142,15 @@ def _available(text, today):
         return None
 
 
+def misses_window(available, span, today=None):
+    today = today or _today()
+    day = _available(available, today)
+    if day is None or span[1] < today:
+        return False
+    gap = dt.timedelta(days=NEAR_DAYS)
+    return not span[0] - gap <= max(day, today) <= span[1] + gap
+
+
 def _day(d):
     return f"{d.day} {d.strftime('%b')}"
 
@@ -177,6 +190,72 @@ def fit_line(available):
     return f"{found[0]} {found[1]}" if found else ""
 
 
+def _slots(raw, at=None):
+    at = at or tracker.now()
+    return [tracker.show_time(slot) for slot in (raw or "").split(";")
+            if slot and dt.datetime.fromisoformat(slot) > at]
+
+
+def _set_ready(field, value, at):
+    if field not in (*PREP, "slots", "days"):
+        raise ValueError("Use /ready to see the available fields.")
+    if value.lower() == "clear":
+        tracker.drop(f"profile.{field}")
+        return
+    if field == "slots":
+        parts = value.split(";")
+        if not 1 <= len(parts) <= 2:
+            raise ValueError("Give one or two UK times: <code>/ready slots Tue 18:00; Sat 11:30</code>")
+        slots = set()
+        for part in parts:
+            local = tracker.parse_when(part, at)
+            when = local.astimezone(dt.timezone.utc)
+            if when <= at or when.astimezone(tracker.LONDON) != local:
+                raise ValueError("Choose a future UK time that exists on that date.")
+            slots.add(when.isoformat(timespec="minutes"))
+        value = ";".join(sorted(slots))
+    elif field == "days":
+        if not re.fullmatch(r"\d{1,2}", value) or int(value) > 31:
+            raise ValueError("Give the number of commuting days a month (0–31).")
+        value = str(int(value))
+    elif value.lower() not in ("yes", "no"):
+        raise ValueError(f"Use <code>/ready {field} yes</code>, <code>no</code> or <code>clear</code>.")
+    tracker.put(f"profile.{field}", value.lower() if field in PREP else value)
+
+
+def ready(args, rent, at=None):
+    """Only confirmations, not documents, income or bank details, are stored."""
+    at = at or tracker.now()
+    if args:
+        if len(args) == 1 and re.fullmatch(r"£?\d{3,5}", args[0]):
+            rent = int(args[0].lstrip("£"))
+            if not 300 <= rent <= 10000:
+                raise ValueError("Try <code>/ready 1500</code> for a monthly rent.")
+        else:
+            _set_ready(args[0].lower(), " ".join(args[1:]), at)
+    facts = profile()
+    missing = [label for name, (label, _) in FIELDS.items()
+               if name in ("name", "job", "household", "movein", "references") and not facts[name]]
+    span = window()
+    if span and span[1] < at.astimezone(tracker.LONDON).date():
+        missing.append("updated move-in date")
+    slots = _slots(facts["slots"], at)
+    deposit = round(rent * 12 * 5 / 52)
+    lines = [f"<b>Application checklist · £{rent:,.0f}/mo</b>",
+             f"First month + estimated 5-week deposit: ~£{rent + deposit:,.0f}. Confirm actual terms.",
+             f"Example agent check at 30× monthly rent: £{30 * rent:,.0f} gross/year. Criteria vary.",
+             "Draft: " + ("add " + ", ".join(missing) + " via /profile" if missing else "profile complete"),
+             "Viewing (UK): " + (" or ".join(slots) if slots else "no future times"),
+             "<code>/ready slots Tue 18:00; Sat 11:30</code>"]
+    for key, label in PREP.items():
+        default = "yes" if key == "chase" else "no" if key in ("video", "focus") else "not set"
+        lines.append(f"{label}: {facts[key] or default} · <code>/ready {key} yes</code>")
+    lines.extend([f"Commute: {facts['days'] or '20'} days/mo · <code>/ready days 12</code>",
+                  "Use yes/no or clear. Try /ready 1500 for another rent.",
+                  "<i>Never upload documents. Only viewing choices and confirmed document readiness are added to drafts.</i>"])
+    return "\n".join(lines)
+
+
 # ---------- enquiry draft ----------
 
 def _portal(key):
@@ -192,6 +271,9 @@ def draft(listing, today=None):
     missing = [FIELDS[name][0].lower() for name in ("name", "movein", "job", "household") if not facts[name]]
     address = (listing.get("address") or "the property").split(",")[0].strip()
     span = window(today)
+    if span and span[1] < today:
+        span = None
+        missing.append("move-in")
     day = _available(listing.get("available"), today)
     lines = ["Hello,", "",
              f"I'm interested in renting {address}, which I saw on {_portal(listing.get('key'))}. "
@@ -217,16 +299,26 @@ def draft(listing, today=None):
         about.append(f"Smoker: {facts['smoker']}")
     if facts["references"]:
         about.append(f"References: {facts['references']}")
-    if facts["notes"]:
+    if config.rental_edge() and facts["docs"] == "yes":
+        about.append("I have my application documents ready.")
+    if facts["notes"] and not re.search(r"\b(?:up[ -]?front|advance|above asking|outbid)\b", facts["notes"], re.I):
         about.append(facts["notes"])
-    lines += ["", "A little about me:", *[f"- {item}" for item in about], "",
-              "Could you let me know your earliest available viewing slots? I'm flexible and can view at "
-              "short notice.", "", "Many thanks,", facts["name"] or "[your name]"]
+    slots = _slots(facts["slots"]) if config.rental_edge() else []
+    viewing = ("I can view on " + " or ".join(slots) + " (UK time). Would that work?" if slots
+               else "Could you let me know your earliest available viewing slots?")
+    if config.rental_edge() and facts["video"] == "yes":
+        viewing += " Would a live video viewing be possible too?"
+    lines += ["", "A little about me:", *[f"- {item}" for item in about], "", viewing,
+              "", "Many thanks,", facts["name"] or "[your name]"]
     text = "\n".join(lines)
     out = (f"✍️ <b>Enquiry draft</b> · {html.escape(address[:60])}\n<pre>{html.escape(text, quote=False)}</pre>\n"
            "<i>Copy it into the portal's contact form or your email; PisoBot never contacts agents.</i>")
     if missing:
         out += f"\nAdd {', '.join(missing)} with /profile to fill the gaps."
+    if config.rental_edge():
+        out += "\n<b>By phone:</b> Is it still available? " + html.escape(viewing)
+        if listing.get("rent"):
+            out += f"\nApplication checklist: /ready {listing['rent']:.0f}"
     return out, missing
 
 
@@ -241,6 +333,8 @@ def show_profile():
         shown = html.escape(current) if current else f"<i>not set</i> (e.g. {html.escape(example)})"
         lines.append(f"{label}: {shown}  <code>/profile {name}</code>")
     lines.append("\nSet one with <code>/profile name Alex Smith</code>; <code>/profile pets clear</code> removes it.")
+    if config.rental_edge():
+        lines.append("/ready – viewing times, video, application checklist and commuting days")
     return "\n".join(lines)
 
 
@@ -261,13 +355,15 @@ def _numbers(all_in, travel, crime, scale):
 
 
 def tier(l, chat_id, at=None):
-    """"top" when the home was first listed within TOP_HOURS, or its numbers (all-in cost, commute,
+    """Use the assessed priority on edge alerts. Classic: first listed within TOP_HOURS, or its numbers (all-in cost, commute,
     crime, weighted as ranking.score) are in the best fifth of this person's matched verdicts over
     the last TOP_DAYS days; else None. Taste and red-flag adjustments are left out because verdicts
     do not store them, so the comparison is like for like."""
     at = at or dt.datetime.now(dt.timezone.utc)
     if l.tenure != "rent":
         return None
+    if l.opportunity is not None:
+        return "top" if l.opportunity.priority else None
     if l.first_listed_at:
         try:
             listed = dt.datetime.fromisoformat(l.first_listed_at)

@@ -69,6 +69,8 @@ class Watcher:
         self._metrics_writer = app_metrics.Writer()
         self._facts_proc = None       # the supervised post-alert facts step (a child process), if one is running
         self._facts_started = 0.0
+        self._radar_sources = []
+        self._budgets = {}
 
     def request_run(self, kind, chat_id=None):
         """chat_id: who asked for a report; None is the owner. Scans always cover everyone."""
@@ -119,6 +121,7 @@ class Watcher:
             metric_user["funnel"] = result.get("funnel") or {}
 
         alert_budgets = {p.chat_id: pipeline.new_alert_budget() for p in people}
+        self._budgets = alert_budgets
         with pipeline.locked(), waf.cycle():
             for params, group in users.search_groups(people):
                 if stop_event is not None and stop_event.is_set():
@@ -129,9 +132,13 @@ class Watcher:
                     if not hasattr(pipeline.SOURCES[source], "RENT_REFRESH_MINUTES"):
                         cache.put("rent_search", source, {})
                 source_errors = {}
+                limits = {}
+                if not dry_run and params["radius"] <= config.DEEP_SWEEP_MILES:
+                    limits = {s: config.RENT_MAX_PAGES - 1 for s in self._radar_sources}
                 with users.criteria(params):
                     prefetched = pipeline.fetch_sources(
-                        self.sources, stop_event, failure_details=source_errors, source_stats=source_stats)
+                        self.sources, stop_event, failure_details=source_errors, source_stats=source_stats,
+                        **({"page_limits": limits} if limits else {}))
                 for failed_source in prefetched[1]:
                     detail = source_errors.get(failed_source)
                     add_stage(f"fetch_sources[{failed_source}]: {detail}" if detail
@@ -258,7 +265,7 @@ class Watcher:
     def start_facts_step(self):
         """After a cycle's sends are complete (never inside a sweep slice): if optional facts are wanted and no step is running,
         start the supervised child (`python -m pisobot.facts`). It takes no run lock and cannot block the next cycle."""
-        if not facts.enabled() or self.reap_facts() == "running" or not facts.pending():
+        if not facts.worker_enabled() or self.reap_facts() == "running" or not facts.pending():
             return
         try:
             proc = subprocess.Popen([sys.executable, "-m", "pisobot.facts"], stdin=subprocess.DEVNULL,
@@ -329,6 +336,64 @@ class Watcher:
                 _put_meta("watch_initialized", "1")
         return result
 
+    def radar(self, stop_event, deadline):
+        """Spend one reserved page per swept portal on the newest adverts in the *whole* commute search.
+
+        Run between full scans, not concurrently: criteria are process-wide. Judge only new/changed
+        facts through the normal sweep gates and receipts. The regular sweep drains unfinished work.
+        """
+        fetched, sent, deferred, failures = 0, 0, 0, set()
+        with pipeline.locked():
+            for params, group in users.search_groups(users.everyone()):
+                if stop_event.is_set() or time.monotonic() >= deadline:
+                    break
+                if params["radius"] > config.DEEP_SWEEP_MILES:
+                    continue
+                with users.criteria({**params, "radius": config.DEEP_SWEEP_MILES}):
+                    listings, failed = pipeline.fetch_sources(
+                        self._radar_sources, stop_event, page_limits={s: 1 for s in self._radar_sources})
+                failures.update(failed)
+                fetched += len(listings)
+                if not listings:
+                    continue
+                pipeline.archive_adverts(listings)
+                for person in group:
+                    if stop_event.is_set() or time.monotonic() >= deadline:
+                        break
+                    budget = self._budgets.get(person.chat_id)
+                    if not budget or not budget["attempts"] or not budget["remaining"]:
+                        continue
+                    if not person.owner and users.get(person.chat_id) is None:
+                        continue
+                    with users.use(person), users.criteria(person.params):
+                        settings = pipeline.settings_key(person)
+                        if not _meta("watch_initialized") or _meta("watch_settings") != settings:
+                            continue
+                        ready = {s for s in self._radar_sources if _meta(f"sweep_base:{s}") == settings}
+                        items = archive.unjudged(person.chat_id, [l for l in listings if l.source in ready], settings)
+                        if items:
+                            try:
+                                result = pipeline._run(self._radar_sources, False, self.verbose, rentals=True,
+                                                       watch=True, sweep=True, radar=True, stop_event=stop_event,
+                                                       prefetched=(items, []), alert_budget=budget, deadline=deadline)
+                                sent += result["sent"]
+                            except InterruptedError:
+                                raise
+                            except Exception as ex:
+                                deferred += 1
+                                log.warning("Radar delivery deferred for one profile (%s)", type(ex).__name__)
+        _put_meta("radar_last", json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                                            "fetched": fetched, "failed": sorted(failures), "deferred": deferred}))
+        log.info("Wide radar: %s adverts, %s alerts, %s failed sources", fetched, sent, len(failures))
+        return sent
+
+    def _flush_radar(self):
+        for module in (timing, signals, facts):
+            try:
+                module.flush()
+            except Exception as ex:
+                log.warning("Radar extras skipped (%s)", type(ex).__name__)
+
     def _lookup_health(self, degraded):
         """One push warning per sustained incident; transient send failure leaves it retryable."""
         _put_meta("watch_degraded_adverts", degraded)
@@ -386,21 +451,40 @@ class Watcher:
         listener = threading.Thread(target=listen, name="telegram", daemon=True)
         listener.start()
         self._set_metrics_listener_up(listener.is_alive() and not stop_event.is_set())
+        if config.rental_edge() and config.RENT_MAX_PAGES >= 2 and sweep.enabled(self.sources):
+            self._radar_sources = sweep.swept(self.sources)
         next_cycle = time.monotonic()
+        next_radar = None
         try:
             while not stop_event.is_set():
                 self.reap_facts()
-                remaining = max(0, next_cycle - time.monotonic())
+                due = min(next_cycle, next_radar) if next_radar is not None else next_cycle
+                remaining = max(0, due - time.monotonic())
                 try:
                     kind, chat_id = self.pending.get(timeout=min(remaining, 1))
                 except queue.Empty:
-                    if time.monotonic() < next_cycle:
+                    now = time.monotonic()
+                    if now < due:
+                        continue
+                    if now < next_cycle:
+                        next_radar = None
+                        try:
+                            self.radar(stop_event, next_cycle - 15)
+                        except InterruptedError:
+                            break
+                        except Exception as ex:
+                            log.warning("Wide radar skipped (%s)", type(ex).__name__)
+                        finally:
+                            self._flush_radar()
+                        self.start_facts_step()
                         continue
                     kind, chat_id = "rentals", None
                 if stop_event.is_set():
                     break
                 with self.guard:
                     self.running = True
+                started = time.monotonic()
+                next_radar = None
                 try:
                     result = self.cycle(kind, stop_event, chat_id=chat_id if kind == "report" else None)
                 except InterruptedError:
@@ -422,7 +506,15 @@ class Watcher:
                 finally:
                     with self.guard:
                         self.running = False
-                next_cycle = time.monotonic() + interval_minutes() * 60 * random.uniform(0.75, 1.25)
+                now = time.monotonic()
+                delay = interval_minutes() * 60 * random.uniform(0.75, 1.25)
+                if self._radar_sources:
+                    # Start-to-start cadence; no burst of catch-up requests after an overrun.
+                    next_cycle = max(now + min(60, delay), started + delay)
+                    if next_cycle - now > 90:
+                        next_radar = max(now + 30, started + delay / 2)
+                else:
+                    next_cycle = now + delay
                 self.start_facts_step()
         finally:
             stop_event.set()

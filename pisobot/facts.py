@@ -1,4 +1,4 @@
-"""Optional EPC and floorplan facts about an alerted home, delivered AFTER the alert.
+"""Optional EPC, floorplan facts and priority photo previews, delivered AFTER the alert.
 
 The alert goes out exactly as the release sends it. Nothing here exists in the path before Telegram accepts a card or before its
 receipt and acknowledgement are written. `_run` keeps the accepted message id in a local variable and, after its own receipts,
@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import fields
 
-from . import budget, config, epc, factsdb, localdb
+from . import budget, config, epc, factsdb, localdb, opportunity
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ def floorplan_enabled():
 
 
 def enabled():
-    """Any optional facts source enabled (environment checks only, no I/O)."""
+    """Optional EPC or floorplan source enabled (environment checks only, no I/O)."""
     return epc.enabled() or floorplan_enabled()
 
 
@@ -93,9 +93,15 @@ def capture(listing, result, chat_id, now=None):
         return None
     if type(message_id) is not int or listing.tenure != "rent":
         return None
-    if not (listing.floorplan or listing.floor_area_m2 or getattr(listing, "full_postcode", None) or listing.postcode_full):
+    gallery = []
+    if config.rental_edge() and opportunity.priority(listing):
+        from . import photos
+        gallery = photos.urls(listing)
+    if not (gallery or listing.floorplan or listing.floor_area_m2 or getattr(listing, "full_postcode", None) or listing.postcode_full):
         return None
     payload = {name: getattr(listing, name, None) for name in PAYLOAD_FIELDS}
+    if gallery:
+        payload["images"] = gallery
     payload["description"] = (payload["description"] or "")[:400]
     return {"chat_id": str(chat_id), "key": listing.key, "message_id": message_id,
             "created_at": _stamp(now or _now()), "payload": json.dumps(payload, sort_keys=True)}
@@ -120,9 +126,13 @@ def flush():
     person's sends are done. Short busy timeout, skipped on contention, never raises; not in dry runs (nothing is ever deferred there)."""
     with _buffer_lock:
         rows, _buffer[:] = list(_buffer), []
-    if not rows or os.environ.get("STORAGE") != "local" or not enabled():
+    if not rows or os.environ.get("STORAGE") != "local":
         return 0
     try:
+        if not enabled():
+            rows = [r for r in rows if config.rental_edge() and json.loads(r["payload"]).get("images")]
+            if not rows:
+                return 0
         with _db() as db:
             before = db.total_changes
             for r in rows:
@@ -134,7 +144,7 @@ def flush():
         return 0
 
 
-def pending(now=None):
+def pending(now=None, media_only=False):
     """Rows a step could still work on. 0 when there is no facts.db (never creates one) or on contention."""
     if os.environ.get("STORAGE") != "local" or not factsdb.exists():
         return 0
@@ -143,10 +153,15 @@ def pending(now=None):
         with factsdb.connect(None, create=False) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'facts_wanted'").fetchone():
                 return 0
-            return db.execute("SELECT COUNT(*) FROM facts_wanted WHERE state = 'wanted' AND created_at >= ? AND attempts < ?",
+            media = " AND json_array_length(payload, '$.images') > 0" if media_only else ""
+            return db.execute("SELECT COUNT(*) FROM facts_wanted WHERE state = 'wanted' AND created_at >= ? AND attempts < ?" + media,
                               (_stamp(now - EXPIRY), MAX_ATTEMPTS)).fetchone()[0]
     except Exception:
         return 0
+
+
+def worker_enabled():
+    return enabled() or (config.rental_edge() and pending(media_only=True) > 0)
 
 
 # ---------------------------------------------------------------- person checks (read-only, short timeout)
@@ -193,15 +208,22 @@ def compute(listing, deadline, epc_client=None, store=None, now=None, floorplan_
     """Establish optional facts for one recipient's card snapshot, in place, within a deadline."""
     token = budget.DEADLINE.set(deadline)
     try:
-        if listing.floor_area_m2:
+        area_work = enabled() or epc_client is not None or floorplan_reader is not None or store is not None
+        if area_work and listing.floor_area_m2:
             epc.note_portal_area(listing, store, now)
         if floorplan_enabled() or floorplan_reader is not None:
             from . import floorplan
             floorplan.annotate(listing, floorplan_reader)
         if epc.enabled() or epc_client is not None:
             epc.annotate(listing, epc_client)
-        if listing.floor_area_m2:
+        if area_work and listing.floor_area_m2:
             epc.value_for(listing, store, now)
+        if config.rental_edge() and listing.images and not budget.expired():
+            try:
+                from . import photos
+                listing.preview, listing.photo_notes = photos.review(listing, now)
+            except Exception as ex:
+                log.warning("Photo preview unavailable (%s)", type(ex).__name__)
     finally:
         budget.DEADLINE.reset(token)
     return listing
@@ -213,6 +235,7 @@ def compose(listing):
     line = epc.card_line(listing)
     notes = [f"⚠️ Check advert: {n}" for n in getattr(listing, "check_notes", [])]
     parts = ([html.escape(line, quote=False)] if line else []) + [html.escape(n, quote=False) for n in notes]
+    parts.extend(html.escape(n, quote=False) for n in getattr(listing, "photo_notes", ()))
     return "\n".join(parts)
 
 
@@ -349,7 +372,11 @@ def run_step(now=None, seconds=None, send=None, clock=time.monotonic, epc_client
         except Exception:
             break
         try:
-            send(row["chat_id"], row["message_id"], text)
+            preview = getattr(listing, "preview", None)
+            if preview:
+                send(row["chat_id"], row["message_id"], text, photo=preview)
+            else:
+                send(row["chat_id"], row["message_id"], text)
         except Exception as ex:
             log.warning("facts: reply for %s failed (%s)", row["key"], type(ex).__name__)
             with contextlib.suppress(Exception):
@@ -370,7 +397,7 @@ def main():
     import fcntl
     import signal
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if os.environ.get("STORAGE") != "local" or not enabled() or not factsdb.exists():
+    if os.environ.get("STORAGE") != "local" or not worker_enabled() or not factsdb.exists():
         return 0
     lock = open(factsdb.path().with_suffix(".lock"), "w")
     try:

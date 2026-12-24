@@ -79,9 +79,9 @@ def _listing(x):
     return private_rent_costs(l)
 
 
-def search():
+def search(page_limit=None):
     out, seen = [], set()
-    for page in range(1, config.RENT_MAX_PAGES + 1):
+    for page in range(1, (config.RENT_MAX_PAGES if page_limit is None else page_limit) + 1):
         # newest first (listing update date): the default "recommended" order hid new adverts behind page 3
         params = {"radius": float(config.RENT_SEARCH_MILES), "min-bedrooms": min_bedrooms(),
                   "max-price": int(config.MAX_RENT), "sort-field": "update_date"}
@@ -142,7 +142,9 @@ def band_page(low, high, page):
             "more": bool((results.get("paginationControls") or {}).get("next"))}
 
 
-def fetch():
+def fetch(page_limit=None):
+    if page_limit is not None:
+        return search(page_limit)
     return cached_search("otmr", search)
 
 

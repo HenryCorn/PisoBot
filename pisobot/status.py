@@ -29,7 +29,8 @@ def _when(iso, now):
 def status_text(now=None):
     now = now or dt.datetime.now(dt.timezone.utc)
     meta = {r["name"]: r["value"] for r in _primary(
-        "SELECT name, value FROM meta WHERE name IN ('watch_last_success', 'watch_failures', 'watch_degraded_adverts')")}
+        "SELECT name, value FROM meta WHERE name IN ('watch_last_success', 'watch_failures', "
+        "'watch_degraded_adverts', 'radar_last')")}
     lines = ["<b>📡 PisoBot status</b>"]
     if meta.get("watch_last_success"):
         lines.append(f"Last complete scan: {_when(meta['watch_last_success'], now)}")
@@ -65,6 +66,12 @@ def status_text(now=None):
                 home = f'<a href="{url}">{label}</a>' if url else label
                 lines.append(f"• {home} — {row['failures']} attempts; slow retry scheduled")
 
+    if config.rental_edge() and meta.get("radar_last"):
+        radar = json.loads(meta["radar_last"])
+        missing = ", ".join(radar["failed"])
+        lines.append(f"\n<b>Wide radar</b> · {_when(radar['at'], now)} · {radar['fetched']} adverts"
+                     + (f" · failed: {html.escape(missing)}" if missing else "")
+                     + (" · delivery deferred" if radar.get("deferred") else ""))
     lines.append("\n<b>Deep sweep</b>")
     if config.DEEP_SWEEP_HOURS <= 0:
         lines.append("• off (DEEP_SWEEP_HOURS=0)")

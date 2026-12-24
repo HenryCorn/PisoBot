@@ -18,10 +18,11 @@ from zoneinfo import ZoneInfo
 from requests import RequestException
 
 from . import (archive, cache, collage, config, costs, d1, enrich, extract, facts, intelligence, mapgen, models, net,
-               flatmetrics, places, prefs, ranking, renter, rental_text, signals, taste, telegram, timing, tracker, users, waf)
+               flatmetrics, opportunity, places, prefs, ranking, renter, rental_text, signals, taste, telegram, timing,
+               tracker, users, waf)
 from .sources import (dexters, foxtons, gumtree, lq, nhg, onthemarket, openrent, otm_rent, rightmove,
                       sharetobuy, spareroom, zoopla)
-from .sources import detail_fields, private_rent_costs
+from .sources import below_minimum, detail_fields, private_rent_costs
 
 SOURCES = {"stb": sharetobuy, "lq": lq, "nhg": nhg, "otm": onthemarket, "rm": rightmove,
            "otmr": otm_rent, "zp": zoopla, "orent": openrent, "sr": spareroom,
@@ -149,7 +150,7 @@ def passes_basic(l, sweep=False, stage=None, defer_model=False):
                 return "studio"
         if (max(l.bedrooms, 1) if studio else l.bedrooms) < config.MIN_BEDROOMS:
             return "beds"
-        if archive.enabled() and _private_rental(l) and l.rent is not None and l.rent < config.RENT_MIN:
+        if archive.enabled() and _private_rental(l) and l.rent is not None and below_minimum(l):
             return "min_rent"
         by_rules = l.excluded_by_keywords()
         if by_rules and not (extract.enabled() or extract._default is not None):
@@ -205,7 +206,8 @@ def passes_area(l, deadline=None, clock=time.monotonic):
     # set before the limit is applied so a rejection still records the minutes it was judged on
     l.travel_minutes, l.route, l.station, l.walk_minutes = j["minutes"], j["route"], j["station"], j["walk"]
     l.changes = j.get("changes", 0)
-    l.commute_cost_monthly = enrich.monthly_commute_cost(j.get("fare_pence"))
+    l.fare_pence = j.get("fare_pence")
+    l.commute_cost_monthly = enrich.monthly_commute_cost(l.fare_pence)
     # Personal limits on the same journey, before the crime lookup (a further request) is spent
     if config.MAX_WALK_MINUTES is not None and (l.walk_minutes or 0) > config.MAX_WALK_MINUTES:
         return "walk"
@@ -262,6 +264,8 @@ def _record(l, today, alerted, prev=None):
             record["dropped_from"] = prev.get("dropped_from")
     if prev.get("delivery_intent") is not None:
         record["delivery_intent"] = prev["delivery_intent"]  # never invent a newer delivery receipt
+    if "lead" in prev:
+        record["lead"] = prev["lead"]
     return record
 
 
@@ -363,7 +367,7 @@ def locked():
     return run_lock() if os.environ.get("STORAGE") == "local" else contextlib.nullcontext()
 
 
-def fetch_sources(selected, stop_event=None, failure_details=None, source_stats=None):
+def fetch_sources(selected, stop_event=None, failure_details=None, source_stats=None, page_limits=None):
     """Every selected portal once: (listings, failed source names)."""
     listings, failures = [], []
     for name in selected:
@@ -372,7 +376,8 @@ def fetch_sources(selected, stop_event=None, failure_details=None, source_stats=
         started = time.monotonic()
         failed = False
         try:
-            got = SOURCES[name].fetch()
+            limit = (page_limits or {}).get(name)
+            got = SOURCES[name].fetch() if limit is None else SOURCES[name].fetch(page_limit=limit)
             print(f"[{name}] {len(got)} listings")
             listings += got
             if source_stats is not None:
@@ -471,7 +476,7 @@ def _send_change(l, reason):
 
 def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=False, rentals=False,
          watch=False, baseline=False, stop_event=None, prefetched=None, sweep=False,
-         sweep_keys=(), alert_budget=None, deadline=None, clock=time.monotonic):
+         sweep_keys=(), alert_budget=None, deadline=None, clock=time.monotonic, radar=False):
     """prefetched: (listings, failures) shared by several people's runs in one cycle; each run
     works on its own copy so per-person refinement and costs never leak between people.
     sweep: the listings come from the market archive (deep sweep), not a portal fetch; the person's
@@ -494,6 +499,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     seen_before = copy.deepcopy(seen)
     p = prefs.load()
     live = not dry_run and not preview_dir
+    edge = live and local_rentals and config.rental_edge()
     alerted = [v for v in seen.values() if v.get("alerted")]
     if prefetched is None:
         listings, failures = fetch_sources(selected, stop_event)
@@ -654,6 +660,17 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
     taste_engine = taste.TasteProfile(
         p.get("saved", {}), p.get("hidden", []), p.get("hidden_dev", []), seen, p.get("feedback", [])
     )
+    comps, office_days, move_window, focus = {}, 20, None, False
+    if edge and matches:
+        candidates = [l for l in matches if not watch or l.key not in seen or price_dropped(l, seen[l.key])]
+        comps = opportunity.comparisons(candidates)
+        try:
+            options = renter.profile()
+            office_days = int(options["days"] or 20)
+            focus = options["focus"] == "yes"
+            move_window = renter.window()
+        except Exception as ex:
+            print(f"Search preferences unavailable ({type(ex).__name__})", file=sys.stderr)
     for l in matches:
         try:
             l.red_flags = intelligence.detect_red_flags(l.description)
@@ -661,9 +678,18 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             l.livability_tags = intelligence.nearby_green_spaces(l.lat, l.lng)
             if places.enabled():           # optional (PLACE_TILES=1): in-memory lookup, never raises
                 l.place_line = places.line(l.lat, l.lng)
-            l.rent_savings = intelligence.opportunity_cost_savings(l, use_archive=live)
+            if edge:
+                if l.fare_pence is not None or not office_days:
+                    l.commute_cost_monthly = enrich.monthly_commute_cost(l.fare_pence or 0, 2 * office_days)
+                comp = comps.get(l.key)
+                l.rent_savings = max(0, round(comp.median - l.rent)) if comp else None
+            else:
+                l.rent_savings = intelligence.opportunity_cost_savings(l, use_archive=live)
             l.deal_tag = intelligence.deal_hunter_signals(l, seen.get(l.key), use_archive=live)
             l.match_score, l.match_reasons = taste_engine.match(l)
+            if edge:
+                mismatch = move_window and renter.misses_window(l.available, move_window)
+                l.opportunity = opportunity.assess(l, comp, bool(mismatch))
         except Exception as ex:
             print(f"intelligence skipped for {l.key}: {net.sanitize_error(ex)}", file=sys.stderr)
 
@@ -711,7 +737,7 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             if l.tenure == "rent" and l.rent is not None and (prev.get("rent") is None or l.rent > prev["rent"]):
                 prev["rent"] = l.rent   # first sight of this record's rent, or the advert went up
     f_map = archive.delivery_failures(person_id, [x[0].key for x in to_send]) if (local_rentals and live) else {}
-    to_send.sort(key=lambda x: (f_map.get(x[0].key, 0) > 0, ranking.score(x[0])))
+    to_send.sort(key=lambda x: (f_map.get(x[0].key, 0) > 0, not opportunity.priority(x[0]), ranking.score(x[0])))
 
     # 🆕 = first seen since the last report (older records only have a date: treat as reported).
     # On-demand rentals reports keep their own "last report" so they never stand in for 06:30/18:00.
@@ -855,8 +881,10 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             print(f"  ~ [drop] suppressed cross-portal duplicate of {prior_drop} ({l.key})")
             send_state = "told"
         else:
-            _ensure_photos(l)
-            if reason == "new" and archive.enabled():
+            l.quiet_match = edge and focus and reason == "new" and not opportunity.priority(l)
+            if not opportunity.priority(l) and not l.quiet_match:
+                _ensure_photos(l)
+            if ((reason == "new" and not edge) or opportunity.priority(l)) and archive.enabled():
                 _set_urgency(l)
             alert_budget["attempts"] = attempts_left - 1
             try:
@@ -882,8 +910,8 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
             if timing.enabled():
                 try:
                     # Capture in memory only: no I/O between Telegram acceptance and the receipt.
-                    timing_rows.append(timing.capture(
-                        l, reason, "sweep" if sweep or l.key in sweep_keys else "head"))
+                    via = "radar" if radar else "sweep" if sweep or l.key in sweep_keys else "head"
+                    timing_rows.append(timing.capture(l, reason, via))
                 except Exception as ex:
                     print(f"alert timing capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
             if signals.enabled():      # memory only: no I/O between Telegram accepting the card and the receipt
@@ -891,9 +919,12 @@ def _run(selected, dry_run, verbose, report=False, preview_dir=None, scheduled=F
                     signals.defer(signals.capture(l, person_id, "alert"))
                 except Exception as ex:
                     print(f"signal capture skipped ({net.sanitize_error(ex)})", file=sys.stderr)
-            if reason == "new" and facts.enabled():           # an environment check and a list append; no I/O before the receipt
+            if reason == "new" and (facts.enabled() or opportunity.priority(l)):
                 accepted_cards.append((l, sent_card))
         seen[l.key] = _record(l, today, alerted=True, prev=prev_record)
+        if edge and reason == "new" and send_state == "sent":
+            seen[l.key]["lead"] = {"priority": opportunity.priority(l), "station": l.station,
+                                   "via": "radar" if radar else "sweep" if sweep else "head"}
         if reason == "drop" and send_state == "sent" and prev_record and prev_record.get("rent") is not None:
             seen[l.key]["dropped_at"] = today
             seen[l.key]["dropped_from"] = prev_record["rent"]

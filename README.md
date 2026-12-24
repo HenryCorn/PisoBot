@@ -1,5 +1,10 @@
 # PisoBot
 
+**Running the rental watcher on a Pi?** Start with `/edge` (commute and viewing results),
+`/leads` (cuts, relistings and affordable schemes), `/agents` (who to call) and `/ready`
+(application checklist and viewing times). The [local watcher](deploy/vps/README.md#rental-edge)
+searches continuously. The on-demand-only rental instructions below describe the cloud workflow.
+
 Telegram alerts for London shared-ownership / London Living Rent flats that fit:
 
 - ≥ 1 bedroom (no studios, flat-shares, over-55/sheltered schemes)
@@ -22,7 +27,7 @@ All thresholds live in `pisobot/config.py` and can be overridden with env vars o
 | OnTheMarket lettings (`otmr`) | `__NEXT_DATA__` of `/to-rent/flats-apartments/oxford-circus-station/` + details page |
 | Zoopla lettings (`zp`) | React Server Components stream (`self.__next_f`) of `/to-rent/flats/oxford-circus/` + details page; Decodo only |
 
-**Private rentals are on demand only**: scheduled runs and `/report` cover shared ownership;
+**In the cloud workflow, private rentals are on demand only**: scheduled runs and `/report` cover shared ownership;
 `/rentals` in Telegram (or the workflow's *rentals* box, `python -m pisobot.main --rentals`) searches the
 three lettings sources and sends a separate rentals report, with its own map at `docs/rentals.html`.
 It never counts as the 06:30/18:00 report. The hard limit is the advertised monthly rent, `MAX_RENT` (£1,600); the portals are searched with

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from requests import RequestException
 
-from . import collage, config, net, ranking, signals, tgtext, timing, users
+from . import collage, config, net, opportunity, ranking, signals, tgtext, timing, users
 from .sources import PRIVATE_RENT
 
 API = "https://api.telegram.org/bot{token}/{method}"
@@ -227,6 +227,8 @@ def commute_line(l):
     minutes = f"{l.travel_minutes}m" if l.travel_minutes is not None else "TBC"
     fare_cost = getattr(l, "commute_cost_monthly", None)
     fare = "" if fare_cost is None else (" · £0 fare" if fare_cost == 0 else f" · ~£{fare_cost}/mo fare")
+    if l.opportunity and fare_cost:
+        fare += f" · ~{_money(l.monthly_cost + fare_cost)} incl. commute"
     return f"🚇 <b>{minutes}</b> to {e(config.TARGET_NAME)} <i>({e(first + route)})</i>{fare}"
 
 
@@ -252,6 +254,8 @@ def format_listing(l, reason="new", rank=None, flags=""):
     title.append(f'<a href="{e(l.url)}">{e(l.address.split(",")[0][:90])}</a>')
     lines = [head + "<b>" + " · ".join(title) + (" " + e(flags) if flags else "") + "</b>"]
     lines += finance_lines(l)
+    if l.opportunity:
+        lines.append(e(opportunity.line(l)))
     lines.append(facts_line(l))
     if portal_line(l):
         lines.append(portal_line(l))
@@ -264,7 +268,7 @@ def format_listing(l, reason="new", rank=None, flags=""):
     if getattr(l, "ai_summary", None):
         lines.append(f"ℹ️ <i>{e(l.ai_summary)}</i>")
     tags = []
-    if getattr(l, "match_score", None) and l.match_score >= 70:
+    if not l.opportunity and getattr(l, "match_score", None) and l.match_score >= 70:
         reason_txt = f" ({l.match_reasons[0]})" if getattr(l, "match_reasons", None) else ""
         tags.append(f"✨ <b>{l.match_score}% Match</b>{reason_txt}")
     tags.append("🛡️ Crime: " + crime_label(l))
@@ -274,7 +278,7 @@ def format_listing(l, reason="new", rank=None, flags=""):
             tags.append(flag)
     if getattr(l, "deal_tag", None):
         tags.append(l.deal_tag)
-    if getattr(l, "rent_savings", None):
+    if not l.opportunity and getattr(l, "rent_savings", None):
         tags.append(f"💡 ~£{l.rent_savings}/mo below local median rent" if l.scheme == PRIVATE_RENT
                     else f"💡 Saves ~£{l.rent_savings}/mo vs rent")
     if (l.service_charge or 0) > config.HIGH_SERVICE_CHARGE:
@@ -342,6 +346,10 @@ def _loud(l):
 def send_listing(l, reason="new"):
     text = format_listing(l, reason)
     kb = listing_keyboard(l, saved=reason == "saved")
+    if opportunity.priority(l):
+        return send_text(text, kb, loud=_loud(l))
+    if l.quiet_match:
+        return send_text(text, kb, silent=True)
     shown = []
     jpeg = collage.build(l, sources=shown)
     if not jpeg:
@@ -390,9 +398,13 @@ def send_text(text, reply_markup=None, silent=False, loud=False):
     return result
 
 
-def send_reply(chat_id, message_id, text):
+def send_reply(chat_id, message_id, text, photo=None):
     """A short, silent, threaded reply to an already-sent card (optional facts about the home, facts.py). Works whether the
     card is a photo with a caption or a text message; if the card has gone Telegram still posts it (allow_sending_without_reply)."""
+    if photo:
+        return _call("sendPhoto", chat_id=chat_id, files={"photo": ("preview.jpg", photo, "image/jpeg")},
+                     caption=tgtext.clip_html(text, tgtext.CAPTION), parse_mode="HTML", disable_notification="true",
+                     reply_to_message_id=message_id, allow_sending_without_reply="true")
     return _call("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", disable_web_page_preview="true",
                  disable_notification="true", reply_to_message_id=message_id, allow_sending_without_reply="true")
 

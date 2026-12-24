@@ -23,7 +23,7 @@ import time
 
 import requests
 
-from . import archive, config, d1, dashboard, net, renter, signals, status as reports, tgtext, tracker, users
+from . import archive, config, d1, dashboard, hunt, leads, net, renter, signals, status as reports, tgtext, tracker, users
 
 LOG = logging.getLogger(__name__)
 OFFSET_KEY = "telegram_update_offset"
@@ -77,6 +77,11 @@ HELP = (
     "On rental cards (VPS): ✉️ Enquired starts tracking a home, ✍️ Enquiry text drafts a message "
     "for you to send yourself (PisoBot never contacts agents), 📷 More photos sends the rest.\n"
     "/cancel – stop waiting for a typed answer\n"
+    + ("/ready – application checklist, viewing times and alert preferences\n"
+       "/edge – viewing results and best-value districts for your actual commute\n"
+       "/agents – offices with matches, early listings and viewings\n"
+       "/leads – relistings, reductions and affordable rent registers\n"
+       "/lead – screen a single pasted property alert\n" if config.rental_edge() else "")
     + ("/dashboard – send your saved-flats dashboard as HTML (VPS)\n" if dashboard.enabled() else "")
     + "/help – this message"
 )
@@ -588,6 +593,25 @@ class Handler:
         if command in ("/settings", "/search", "/set"):
             self.settings(words if command == "/set" else words[:1])
             return
+        if command == "/ready" and config.rental_edge():
+            try:
+                self.reply(renter.ready(words[1:], users.effective(self.user or users.owner())["rent"]))
+            except ValueError as error:
+                self.reply(f"⚠️ {error}")
+            return
+        if command == "/lead" and config.rental_edge():
+            self.reply(leads.screen(" ".join(words[1:]), self.user or users.owner()) or
+                       "No clear match. Paste a single advert with beds, district and rent, e.g. "
+                       "<code>/lead 1 bed E17 £1450 pcm</code>. Leave out personal details.")
+            return
+        if command in ("/edge", "/agents", "/leads") and config.rental_edge():
+            try:
+                text = hunt.report(command, self.user or users.owner())
+            except Exception as ex:
+                LOG.warning("Rental report unavailable (%s)", type(ex).__name__)
+                text = "The local archive is busy or unavailable. Try again after the next scan."
+            self.reply(text)
+            return
         if command in ("/pipeline", "/profile", "/onboard", "/cancel"):
             if not users.enabled():
                 self.reply("This command is only available on the VPS bot.")
@@ -1029,7 +1053,7 @@ class Handler:
 
     def _draft(self, listing):
         data = self._advert(listing["key"])
-        text, _ = renter.draft({**listing, "available": data.get("available")})
+        text, _ = renter.draft({**listing, "available": data.get("available"), "rent": data.get("rent")})
         return text
 
     def _photos(self, listing, message_id, answer):
@@ -1178,6 +1202,8 @@ class Handler:
             try:
                 with users.use(person):
                     self._tick_person(person.chat_id or self.chat_id, at)
+                    if person.owner and config.rental_edge():
+                        leads.check(person, lambda text: self.send(text, chat_id=person.chat_id, silent=_quiet(at)))
             except Exception as ex:
                 # Never log details: HTTP errors can disclose the bot token.
                 LOG.warning("Pipeline reminders failed for one person (%s); retrying next tick",
